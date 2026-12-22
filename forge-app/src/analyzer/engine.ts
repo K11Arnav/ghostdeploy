@@ -366,6 +366,11 @@ function detectFeatureFlag(
         if (EXTENSION_LIKE.test(key) || NON_FLAG_PREFIX.test(key)) continue;
         if (!candidates.includes(key)) candidates.push(key);
       }
+      // Also match unquoted TS/JS object property flags, e.g. `enableDynamicCoupons: false`
+      const propMatch = line.match(/\b((?:enable|disable|use|is|flag)[A-Z][A-Za-z0-9_]{2,})\s*[:=]\s*(?:true|false)\b/);
+      if (propMatch && !candidates.includes(propMatch[1])) {
+        candidates.push(propMatch[1]);
+      }
     }
   }
 
@@ -409,7 +414,12 @@ function detectFeatureFlag(
 
   const defaultOffVerifiedInTests = Boolean(
     flagKey &&
-      /expect\([^)]*(?:default|DEFAULT|Flag|FLAG|pricingV2|isPricingV2Enabled)[^)]*\)\.toBe\(false\)/.test(pricing.testCorpus)
+      (/expect\([^)]*(?:default|DEFAULT|Flag|FLAG|pricingV2|isPricingV2Enabled)[^)]*\)\.toBe\(false\)/.test(
+        pricing.testCorpus
+      ) ||
+        new RegExp(`assert\\.(?:strict)?[Ee]qual\\([^)]*${flagKey.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&')}[^)]*,\\s*false\\)`).test(
+          pricing.testCorpus
+        ))
   );
 
   const consumerFile = nonTest.find((file) => /use(?:Get)?\w*Query|onQueryStarted|fetch\(|api\//i.test(file.patch))?.filename ?? '';

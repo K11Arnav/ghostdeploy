@@ -1082,3 +1082,38 @@ test('P1 regression: huge PR comments are bounded well below Forge KVS 240 KiB c
   const bytes = Buffer.byteLength(JSON.stringify(report), 'utf8');
   assert.ok(bytes < 120_000, `expected bounded report under 120 KB, got ${bytes} bytes`);
 });
+
+test('P1 regression: camelCase object-property feature flags in config/featureFlags.ts detect default-off vs default-on', () => {
+  const safeSnap = snapshotFor('K11Arnav', 'ghostdeploy-demo-shop', 2);
+  safeSnap.files = [
+    {
+      filename: 'config/featureFlags.ts',
+      status: 'added',
+      additions: 4,
+      deletions: 0,
+      patch: '@@ -0,0 +1,4 @@\n+export const featureFlags = {\n+  enableDynamicCoupons: false,\n+};',
+    },
+  ];
+  const safeReport = analyzePullRequest({ snapshot: safeSnap, now: NOW, reportId: 'reg-camel-flag-off' });
+  assert.equal(safeReport.findings.some((f) => f.id === 'finding-feature-flag-default-on'), false);
+  assert.ok(
+    safeReport.conditions.some((c) => c.postRollout && /enableDynamicCoupons/.test(c.title)),
+    'expected zombie flag cleanup condition for enableDynamicCoupons'
+  );
+
+  const unsafeSnap = snapshotFor('K11Arnav', 'ghostdeploy-demo-shop', 2);
+  unsafeSnap.files = [
+    {
+      filename: 'config/featureFlags.ts',
+      status: 'added',
+      additions: 4,
+      deletions: 0,
+      patch: '@@ -0,0 +1,4 @@\n+export const featureFlags = {\n+  enableDynamicCoupons: true,\n+};',
+    },
+  ];
+  const unsafeReport = analyzePullRequest({ snapshot: unsafeSnap, now: NOW, reportId: 'reg-camel-flag-on' });
+  assert.ok(
+    unsafeReport.findings.some((f) => f.id === 'finding-feature-flag-default-on'),
+    'expected default-on finding when enableDynamicCoupons defaults to true'
+  );
+});

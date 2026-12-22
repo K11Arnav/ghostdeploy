@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Live demo repository for GhostDeploy (Codegeist 2026): a multi-service e-commerce shop used to demo pre-merge analysis, blast radius and rollout rehearsal.",
   "scripts": {
-    "test": "node --test"
+    "test": "node --test services/pricing/calculatePrice.test.ts"
   },
   "engines": {
     "node": ">=22.6.0"

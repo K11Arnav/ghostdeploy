@@ -1,0 +1,141 @@
+name: GhostDeploy CI & Isolated PR Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  checks: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  demo-service-tests:
+    name: Demo Service Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run pricing & checkout unit tests
+        run: node --test services/pricing/calculatePrice.test.ts
+
+  forge-app-ci:
+    name: Forge App Typecheck, Tests & UI Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            forge-app/package-lock.json
+            forge-app/static/ui/package-lock.json
+
+      - name: Install Forge app & UI dependencies
+        if: hashFiles('forge-app/package.json') != ''
+        run: |
+          cd forge-app && npm ci
+          cd static/ui && npm ci
+
+      - name: Typecheck Forge backend
+        if: hashFiles('forge-app/package.json') != ''
+        run: cd forge-app && npm run typecheck
+
+      - name: Run Forge analyzer & security regression tests
+        if: hashFiles('forge-app/package.json') != ''
+        run: cd forge-app && npm test
+
+      - name: Build Forge Custom UI (React + Vite)
+        if: hashFiles('forge-app/static/ui/package.json') != ''
+        run: cd forge-app && npm run build:ui
+
+  isolated-pr-blast-radius:
+    name: Isolated PR Blast-Radius & SQL Sandbox Check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR merge commit with base history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run deterministic blast-radius & migration sandbox check
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          node -e '
+            import("node:child_process").then(async ({ execSync }) => {
+              const fs = await import("node:fs");
+              const changed = execSync(`git diff --name-only ${process.env.BASE_SHA}...${process.env.HEAD_SHA}`, { encoding: "utf8" })
+                .split("\n").map(s => s.trim()).filter(Boolean);
+              const diff = execSync(`git diff -U3 ${process.env.BASE_SHA}...${process.env.HEAD_SHA}`, { encoding: "utf8" });
+              const addedLines = diff.split("\n").filter(l => l.startsWith("+") && !l.startsWith("+++")).map(l => l.slice(1));
+
+              const sqlHazards = addedLines.filter(l => /\b(DROP\s+(COLUMN|TABLE)|RENAME\s+COLUMN|TRUNCATE\s+TABLE)\b/i.test(l));
+              let impactedServices = [];
+              if (fs.existsSync(".ghostdeploy.json")) {
+                const manifest = JSON.parse(fs.readFileSync(".ghostdeploy.json", "utf8"));
+                const services = manifest.services || manifest.nodes || [];
+                const seeds = new Set();
+                for (const svc of services) {
+                  const paths = svc.paths || svc.affectedFiles || [];
+                  if (paths.some(p => changed.some(f => f === p || f.startsWith(p.replace(/\*+$/, ""))))) {
+                    seeds.add(svc.id || svc.name);
+                  }
+                }
+                const adj = new Map();
+                for (const svc of services) {
+                  const id = svc.id || svc.name;
+                  for (const dep of (svc.consumedBy || svc.dependents || [])) {
+                    if (!adj.has(id)) adj.set(id, []);
+                    adj.get(id).push(dep);
+                  }
+                }
+                for (const edge of (manifest.edges || [])) {
+                  if (!adj.has(edge.from)) adj.set(edge.from, []);
+                  adj.get(edge.from).push(edge.to);
+                }
+                const visited = new Set(seeds);
+                const q = [...seeds];
+                while (q.length) {
+                  const cur = q.shift();
+                  for (const next of (adj.get(cur) || [])) {
+                    if (!visited.has(next)) { visited.add(next); q.push(next); }
+                  }
+                }
+                impactedServices = [...visited];
+              }
+
+              const lines = [
+                `## GhostDeploy Isolated PR Sandbox (#${process.env.PR_NUM})`,
+                `- **Changed files (${changed.length}):** ${changed.map(f => "`" + f + "`").join(", ") || "none"}`,
+                `- **Reachable blast-radius nodes (${impactedServices.length}):** ${impactedServices.map(s => "`" + s + "`").join(", ") || "none"}`,
+                `- **Added destructive SQL statements (${sqlHazards.length}):** ${sqlHazards.length ? sqlHazards.map(s => "`" + s.trim() + "`").join("; ") : "none detected"}`,
+              ];
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
+              console.log(lines.join("\n"));
+            });
+          '
