@@ -125,6 +125,10 @@ function slug(input: string): string {
   return input.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24) || 'item';
 }
 
+function fullSlug(input: string): string {
+  return input.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'item';
+}
+
 function inferOwner(repo: string, corpus: string): string {
   const hay = `${repo} ${corpus}`.toLowerCase();
   if (hay.includes('grafana') || hay.includes('dashboard')) return 'dashboard team';
@@ -653,6 +657,87 @@ function edgeCaseLabels(keys: string[]): string {
     .join(', ');
 }
 
+// ---------------------------------------------------------------------------
+// Review-quality detectors: stale approvals & rubber-stamp LGTMs
+// ---------------------------------------------------------------------------
+
+const RUBBER_STAMP_RE = /^(lgtm|looks good( to me)?|ship it|approved|👍|\+1)[!.\s]*$/i;
+
+function isRubberStampBody(body: string): boolean {
+  const trimmed = body.trim();
+  return trimmed.length === 0 || trimmed.length < 20 || RUBBER_STAMP_RE.test(trimmed);
+}
+
+interface StaleApproval {
+  author: string;
+  body: string;
+  url: string;
+  commitId: string;
+}
+
+function detectStaleApprovals(ctx: AnalysisContext): StaleApproval[] {
+  const head = (ctx.pr.headSha ?? '').toLowerCase();
+  if (!head) return [];
+  const stale: StaleApproval[] = [];
+  for (const comment of ctx.commentsAll) {
+    if (comment.state.toUpperCase() !== 'APPROVED') continue;
+    const commitId = comment.commitId;
+    if (!commitId || commitId.toLowerCase() === head) continue;
+    stale.push({ author: comment.author, body: comment.body, url: comment.url, commitId });
+  }
+  return stale;
+}
+
+interface RubberStampReport {
+  approvals: ReviewCommentExcerpt[];
+  highRiskReasons: string[];
+  changedPaths: string[];
+  severity: 'high' | 'medium';
+}
+
+function detectRubberStamp(ctx: AnalysisContext): RubberStampReport | null {
+  const approvals = ctx.commentsAll.filter((comment) => comment.state.toUpperCase() === 'APPROVED');
+  if (approvals.length === 0) return null;
+
+  const highRiskReasons: string[] = [];
+  const diffSize = ctx.pr.additions + ctx.pr.deletions;
+  if (diffSize >= 250) highRiskReasons.push(`large diff (${ctx.pr.additions} additions / ${ctx.pr.deletions} deletions)`);
+  if (ctx.breaking) highRiskReasons.push('breaking API contract change');
+  if (ctx.schema) highRiskReasons.push('database migration');
+  if (ctx.pricing.isPricing) highRiskReasons.push('pricing calculation change');
+  if (highRiskReasons.length === 0) return null;
+
+  // Every approval must be empty or purely rubber-stamp...
+  if (!approvals.every((approval) => isRubberStampBody(approval.body))) return null;
+  // ...and there must be no substantive review comment elsewhere on the PR.
+  const hasSubstantiveComment = ctx.commentsAll.some((comment) => {
+    const trimmed = comment.body.trim();
+    return trimmed.length >= 20 && !RUBBER_STAMP_RE.test(trimmed);
+  });
+  if (hasSubstantiveComment) return null;
+
+  const changedPaths = [
+    ...new Set(
+      ctx.rawFiles
+        .filter((file) => !isTestFile(file.filename))
+        .map((file) => file.filename)
+    ),
+  ].slice(0, 12);
+  const severity: RubberStampReport['severity'] =
+    ctx.breaking || ctx.schema || ctx.pricing.isPricing ? 'high' : 'medium';
+
+  return { approvals, highRiskReasons, changedPaths, severity };
+}
+
+function isTestFile(filename: string): boolean {
+  const path = filename.toLowerCase();
+  return (
+    /(^|\/)(__tests__|tests?|spec|specs)\//.test(path) ||
+    /\.(test|spec)\.[a-z0-9]+$/.test(path) ||
+    /(^|\/)test_[^/]+$/.test(path)
+  );
+}
+
 function buildFindings(ctx: AnalysisContext): Finding[] {
   const findings: Finding[] = [];
   const { breaking, schema, pricing, flag, owner, pr } = ctx;
@@ -833,6 +918,89 @@ function buildFindings(ctx: AnalysisContext): Finding[] {
     });
   }
 
+  // Flaky CI retries: a check failed/timed out/cancelled once and passed on a retry.
+  const flakyChecks = ctx.pr.flakyChecks ?? [];
+  if (flakyChecks.length > 0) {
+    const skipped = ctx.pr.skippedChecksCount ?? 0;
+    findings.push({
+      id: 'finding-flaky-ci',
+      category: 'test-gap',
+      severity: 'medium',
+      title: `Flaky CI retry detected: ${flakyChecks.join(', ')}`,
+      description:
+        `Check(s) ${flakyChecks.join(', ')} failed, timed out or were cancelled on an earlier run and passed on a retry. ` +
+        'A retried green check can hide a real regression in the current diff.' +
+        (skipped > 0 ? ` ${skipped} check run(s) were also skipped.` : ''),
+      whyItMatters:
+        'Retrying until green masks nondeterministic failures; the same race, timeout or flake can surface as a production incident after deploy.',
+      evidence: truncate(
+        `Retried checks: ${flakyChecks.join(', ')} · Skipped check runs: ${skipped} · Head: ${ctx.pr.headSha.slice(0, 7)}`,
+        240
+      ),
+      blocksStage: 'DEPLOY',
+      owner,
+      recommendation:
+        `Inspect the failing attempt log for ${flakyChecks.join(', ')}, reproduce it against the current head, and fix or add a deterministic regression test before deploying.`,
+      confidence: 'high',
+    });
+  }
+
+  // Stale approval: an APPROVED review was submitted against an older commit SHA.
+  const staleApprovals = detectStaleApprovals(ctx);
+  if (staleApprovals.length > 0) {
+    const stale = staleApprovals[0];
+    const commit7 = stale.commitId.slice(0, 7);
+    const head7 = ctx.pr.headSha.slice(0, 7);
+    findings.push({
+      id: 'finding-stale-approval',
+      category: 'failure-mode',
+      severity: 'high',
+      title: `Stale approval: @${stale.author} approved an older commit (${commit7}) before head (${head7})`,
+      description:
+        `@${stale.author} approved commit ${commit7}, but the pull request head is now ${head7}. ` +
+        'New commits or a force-push landed after the approval, so the approval does not cover the code that would merge.',
+      whyItMatters:
+        'Merging on a stale approval can ship unreviewed changes that were pushed after the reviewer last looked at the diff.',
+      evidence: truncate(
+        `Approved commit: ${stale.commitId} · Head commit: ${ctx.pr.headSha}${stale.url ? ` · Review: ${stale.url}` : ''}`,
+        240
+      ),
+      blocksStage: 'MERGE',
+      owner,
+      recommendation: `Ask @${stale.author} (or another required reviewer) to re-review and approve the current head commit ${head7}.`,
+      confidence: 'high',
+    });
+  }
+
+  // Rubber-stamp LGTM on a high-risk, large diff with zero substantive review.
+  const rubberStamp = detectRubberStamp(ctx);
+  if (rubberStamp) {
+    const approvers = [...new Set(rubberStamp.approvals.map((approval) => `@${approval.author}`))];
+    const approvalSummary = rubberStamp.approvals
+      .map((approval) => `@${approval.author}: "${truncate(approval.body, 40) || '(empty)'}"`)
+      .join('; ');
+    findings.push({
+      id: 'finding-rubber-stamp-lgtm',
+      category: 'failure-mode',
+      severity: rubberStamp.severity,
+      title: 'Rubber-stamp LGTM detected on high-risk diff',
+      description:
+        `The PR is high-risk (${rubberStamp.highRiskReasons.join(', ')}) and was approved only with empty or rubber-stamp ` +
+        `LGTM response(s): ${approvalSummary}. No substantive review comment addresses the changed paths.`,
+      whyItMatters:
+        'A one-line LGTM on a large or breaking diff means no reviewer actually walked the risky paths, leaving API, schema or pricing regressions unexamined.',
+      evidence: truncate(
+        `High-risk reasons: ${rubberStamp.highRiskReasons.join(', ')} · Approvals: ${approvalSummary} · Paths: ${rubberStamp.changedPaths.slice(0, 5).join(', ')}`,
+        240
+      ),
+      blocksStage: 'MERGE',
+      owner,
+      recommendation:
+        `Run a targeted walkthrough of the changed paths (${rubberStamp.changedPaths.slice(0, 6).join(', ') || 'changed files'}) with ${approvers.join(', ')} and require at least one substantive review comment on the high-risk logic before merge.`,
+      confidence: 'high',
+    });
+  }
+
   return findings;
 }
 
@@ -869,6 +1037,31 @@ function buildConditions(
     push(linkedJiraKey ? { ...condition, linkedJiraKey } : condition);
   }
 
+  // 1b. Stale approvals: the approval was for an older commit than the current head.
+  const staleApprovals = detectStaleApprovals(ctx);
+  if (staleApprovals.length > 0) {
+    const stale = staleApprovals[0];
+    const commit7 = stale.commitId.slice(0, 7);
+    const head7 = ctx.pr.headSha.slice(0, 7);
+    push({
+      id: 'cond-stale-approval',
+      title: `Re-approve current head ${head7} after @${stale.author}'s stale approval on commit ${commit7}`,
+      detail:
+        `@${stale.author} approved commit ${commit7}, but the PR head is now ${head7}. ` +
+        'Obtain a fresh approval from a required reviewer on the current head SHA (or revert the post-approval commits) before merging.',
+      owner,
+      blocksStage: 'MERGE',
+      scopeLimit: `Current head commit ${head7}`,
+      sourceAuthor: stale.author,
+      sourceUrl: stale.url || undefined,
+      sourceQuote: stale.body || `Approved commit ${stale.commitId} before new commits landed on head ${ctx.pr.headSha}.`,
+      origin: 'inferred-from-review',
+      confirmed: false,
+      satisfied: false,
+      linkedJiraKey,
+    });
+  }
+
   // 2. Conditions derived from the diff itself.
   if (flag.flagKey && !(flag.defaultOff && flag.defaultOffVerifiedInTests)) {
     push({
@@ -898,6 +1091,25 @@ function buildConditions(
       origin: 'inferred-from-diff',
       confirmed: false,
       satisfied: false,
+      linkedJiraKey,
+    });
+  }
+
+  // Zombie feature-flag cleanup: every new flag carries a post-rollout sunset obligation.
+  if (flag.flagKey) {
+    push({
+      id: `cond-flag-cleanup-${fullSlug(flag.flagKey)}`,
+      title: `Schedule cleanup & removal of feature flag ${flag.flagKey} after 100% rollout`,
+      detail:
+        `After ${flag.flagKey} has been at 100% rollout for a normal usage cycle, delete the flag, the legacy code path and stale flag configuration so it does not become a zombie flag. ` +
+        'Use the 1-click Create Jira Task action to schedule flag sunset within 14 days of 100% rollout.',
+      owner,
+      blocksStage: 'EXPOSE',
+      scopeLimit: `Post-rollout cleanup: ${flag.flagKey}`,
+      origin: 'inferred-from-diff',
+      confirmed: false,
+      satisfied: false,
+      postRollout: true,
       linkedJiraKey,
     });
   }
@@ -1384,7 +1596,9 @@ interface RehearsalMetrics {
 
 function rehearsalMetrics(ctx: AnalysisContext, findings: Finding[], conditions: ReleaseCondition[]): RehearsalMetrics {
   const highOrCritical = findings.filter((finding) => finding.severity === 'critical' || finding.severity === 'high');
-  const unmet = conditions.filter((condition) => !condition.satisfied);
+  // Post-rollout obligations (e.g. flag cleanup) are tracked but never hold rollout rehearsal.
+  const blockingConditions = conditions.filter((condition) => !condition.postRollout);
+  const unmet = blockingConditions.filter((condition) => !condition.satisfied);
   const edgeCasesMissing = ctx.pricing.isPricing ? ctx.pricing.missingEdgeCases : [];
   const edgeCasesCovered = ctx.pricing.isPricing ? ctx.pricing.coveredEdgeCases : [];
   const mismatchCount =
@@ -1398,7 +1612,7 @@ function rehearsalMetrics(ctx: AnalysisContext, findings: Finding[], conditions:
     held: highOrCritical.length > 0 || unmet.length > 0,
     highOrCritical,
     unmet,
-    satisfiedCount: conditions.length - unmet.length,
+    satisfiedCount: blockingConditions.length - unmet.length,
     mismatchCount,
     matchRatePercent,
     edgeCasesMissing,
@@ -1470,11 +1684,12 @@ function buildRolloutPlans(
   )[0];
 
   const owner = ctx.owner;
+  const blockingConditions = conditions.filter((condition) => !condition.postRollout);
   const requestsFor = (base: number, perFile: number): number => base + ctx.changedFiles.length * perFile;
   const decision = metrics.held ? ('HOLD' as const) : ('ADVANCE' as const);
   const decisionReason = metrics.held
     ? holdReason(metrics)
-    : advanceReason(metrics, conditions.length);
+    : advanceReason(metrics, blockingConditions.length);
 
   // --- Plan A: feature flag canary ---
   const flagStages: RolloutStage[] = [
@@ -1790,8 +2005,8 @@ function buildRolloutPlans(
       : 'Canary internal users, then 1% → 5% → 25% → 50% → 100% of eligible carts with a matched control.'
   );
   combined.push(
-    conditions.length > 0
-      ? `Hold expansion until all ${conditions.length} release condition(s) are confirmed, satisfied and evidenced on the linked Jira task.`
+    blockingConditions.length > 0
+      ? `Hold expansion until all ${blockingConditions.length} release condition(s) are confirmed, satisfied and evidenced on the linked Jira task.`
       : 'Record the rollout decision and evidence at each stage; verify recovery before closing any rollback.'
   );
   combined.push('Verify full rollout over a normal usage cycle, then schedule cleanup of the flag and legacy paths.');
@@ -1828,9 +2043,9 @@ export function recomputeGates(report: AnalysisReport): AnalysisReport {
   const conditions = report.conditions;
   const { pr } = report;
 
-  // A DEPLOY/EXPOSE finding is mitigated once every condition at that stage is satisfied.
+  // A DEPLOY/EXPOSE finding is mitigated once every blocking condition at that stage is satisfied.
   const stageFullySatisfied = (stage: GateDecision['stage']): boolean => {
-    const stageConditions = conditions.filter((condition) => condition.blocksStage === stage);
+    const stageConditions = conditions.filter((condition) => condition.blocksStage === stage && !condition.postRollout);
     return stageConditions.length > 0 && stageConditions.every((condition) => condition.satisfied);
   };
   const isMitigated = (finding: Finding): boolean =>
@@ -1913,7 +2128,9 @@ export function recomputeGates(report: AnalysisReport): AnalysisReport {
     (finding) =>
       finding.blocksStage === 'EXPOSE' && finding.severity !== 'low' && !isMitigated(finding)
   );
-  const exposeUnmet = conditions.filter((condition) => condition.blocksStage === 'EXPOSE' && !condition.satisfied);
+  const exposeUnmet = conditions.filter(
+    (condition) => condition.blocksStage === 'EXPOSE' && !condition.satisfied && !condition.postRollout
+  );
   const exposeBlockers: string[] = [
     ...exposeFindings.map((finding) => finding.title),
     ...exposeUnmet.map((condition) => `Unsatisfied condition: ${condition.title}`),
@@ -1947,7 +2164,9 @@ export function recomputeGates(report: AnalysisReport): AnalysisReport {
   else if (pr.ciStatus === 'pending') riskScore += 4;
   if (report.reversibility === 'irreversible-data') riskScore += 10;
   else if (report.reversibility === 'dual-write-required') riskScore += 6;
-  const pendingExposure = conditions.filter((condition) => condition.blocksStage !== 'MERGE' && !condition.satisfied).length;
+  const pendingExposure = conditions.filter(
+    (condition) => condition.blocksStage !== 'MERGE' && !condition.satisfied && !condition.postRollout
+  ).length;
   riskScore += Math.min(12, pendingExposure * 3);
   report.riskScore = clamp(riskScore, 0, 100);
   report.riskTier =
@@ -1982,17 +2201,26 @@ export function recomputeGates(report: AnalysisReport): AnalysisReport {
   const testGapFinding = findings.find((finding) => finding.category === 'test-gap');
   const testFiles = report.changedFiles.filter((file) => file.category === 'test');
   const pricingFiles = report.changedFiles.filter((file) => file.category === 'pricing');
+  const flakyChecks = pr.flakyChecks ?? [];
+  const skippedChecksCount = pr.skippedChecksCount ?? 0;
+  const ciHealthNote = [
+    flakyChecks.length > 0 ? `Flaky CI retries: ${flakyChecks.join(', ')}.` : '',
+    skippedChecksCount > 0 ? `${skippedChecksCount} skipped check run(s).` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
   checklist.push({
     id: 'test-coverage',
     label: pricingFiles.length > 0 ? 'Pricing regression coverage' : 'Test coverage on changed code',
     status: testGapFinding ? (SEVERITY_BLOCKING(testGapFinding.severity) ? 'fail' : 'warn') : 'pass',
-    detail: testGapFinding
-      ? testGapFinding.title
-      : pricingFiles.length > 0
-        ? `${testFiles.length} test file(s) cover rounding, expired coupons, currency precision, concurrency and the 500 path.`
-        : testFiles.length > 0
-          ? `${testFiles.length} test file(s) updated alongside the change.`
-          : 'No test files changed in this PR.',
+    detail:
+      (testGapFinding
+        ? testGapFinding.title
+        : pricingFiles.length > 0
+          ? `${testFiles.length} test file(s) cover rounding, expired coupons, currency precision, concurrency and the 500 path.`
+          : testFiles.length > 0
+            ? `${testFiles.length} test file(s) updated alongside the change.`
+            : 'No test files changed in this PR.') + (ciHealthNote ? ` ${ciHealthNote}` : ''),
   });
 
   const flagFinding = findings.find((finding) => finding.category === 'feature-flag');
@@ -2013,30 +2241,49 @@ export function recomputeGates(report: AnalysisReport): AnalysisReport {
   });
 
   const failedChecks = pr.ciChecks.filter((check) => FAILED_CHECK_CONCLUSIONS.has(check.conclusion.toLowerCase()));
+  const ciHasRetryOrSkipWarning = flakyChecks.length > 0 || skippedChecksCount > 0;
   checklist.push({
     id: 'ci-status',
     label: 'CI status',
-    status: pr.ciStatus === 'passing' ? 'pass' : pr.ciStatus === 'failing' ? 'fail' : 'warn',
+    status:
+      pr.ciStatus === 'failing'
+        ? 'fail'
+        : pr.ciStatus === 'passing' && !ciHasRetryOrSkipWarning
+          ? 'pass'
+          : 'warn',
     detail:
-      pr.ciStatus === 'passing'
+      (pr.ciStatus === 'passing'
         ? `${pr.ciChecks.length} reported check(s) passing.`
         : pr.ciStatus === 'failing'
           ? `Failing checks: ${failedChecks.map((check) => check.name).join(', ') || 'see CI log'}.`
-          : `CI is ${pr.ciStatus}; treat missing integration data as unknown.`,
+          : `CI is ${pr.ciStatus}; treat missing integration data as unknown.`) +
+      (ciHealthNote ? ` ${ciHealthNote}` : ''),
   });
 
-  const satisfiedCount = conditions.filter((condition) => condition.satisfied).length;
-  const unsatisfied = conditions.filter((condition) => !condition.satisfied);
+  // Post-rollout obligations (feature-flag sunset) are tracked separately from pre-exposure blockers.
+  const blockingConditions = conditions.filter((condition) => !condition.postRollout);
+  const postRolloutConditions = conditions.filter((condition) => condition.postRollout);
+  const satisfiedCount = blockingConditions.filter((condition) => condition.satisfied).length;
+  const unsatisfied = blockingConditions.filter((condition) => !condition.satisfied);
+  const postRolloutOpen = postRolloutConditions.filter((condition) => !condition.satisfied).length;
   checklist.push({
     id: 'release-conditions',
     label: 'Release conditions confirmed & satisfied',
-    status: conditions.length === 0 ? 'pass' : satisfiedCount === conditions.length ? 'pass' : 'fail',
+    status:
+      blockingConditions.length === 0
+        ? 'pass'
+        : satisfiedCount === blockingConditions.length
+          ? 'pass'
+          : 'fail',
     detail:
-      conditions.length === 0
-        ? 'No conditional release requirements outstanding.'
+      blockingConditions.length === 0
+        ? postRolloutConditions.length > 0
+          ? `No blocking release conditions outstanding; ${postRolloutOpen} post-rollout cleanup obligation(s) tracked.`
+          : 'No conditional release requirements outstanding.'
         : unsatisfied.length === 0
-          ? `All ${conditions.length} release condition(s) are satisfied.`
-          : `${unsatisfied.length} of ${conditions.length} condition(s) unsatisfied (${[...new Set(unsatisfied.map((condition) => condition.blocksStage))].join(', ')}).`,
+          ? `All ${blockingConditions.length} blocking release condition(s) are satisfied.` +
+            (postRolloutOpen > 0 ? ` ${postRolloutOpen} post-rollout cleanup obligation(s) still open.` : '')
+          : `${unsatisfied.length} of ${blockingConditions.length} condition(s) unsatisfied (${[...new Set(unsatisfied.map((condition) => condition.blocksStage))].join(', ')}).`,
   });
 
   const reversibilityCopy: Record<AnalysisReport['reversibility'], { status: ChecklistItem['status']; detail: string }> = {
@@ -2114,7 +2361,9 @@ export function analyzePullRequest(input: AnalyzeInput): AnalysisReport {
     commentsAll.push({ ...comment, flaggedAsConditional: isConditionalText(comment.body) });
   }
   commentsAll.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  const reviewComments = commentsAll.slice(0, 12);
+  // Keep empty-body APPROVED reviews in commentsAll for stale/rubber-stamp detection,
+  // but do not surface blank entries in the review excerpt list shown by the UI.
+  const reviewComments = commentsAll.filter((comment) => comment.body.trim().length > 0).slice(0, 12);
 
   const rawFiles = snapshot.files.map((file) => ({ ...file }));
   const changedFiles: ChangedFileSummary[] = rawFiles.map((file) => ({

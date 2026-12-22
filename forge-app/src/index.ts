@@ -410,4 +410,6 @@ resolver.define<SeedIncidentsPayload, SeedIncidentsResult>('seedDemoIncidents', 
   return { createdKeys, report };
 });
 
+export { rovoAnalyzePr, rovoGetGates, rovoCreateTask } from './rovo/actions';
+
 export const handler = resolver.getDefinitions();

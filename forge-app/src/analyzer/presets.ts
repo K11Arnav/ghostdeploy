@@ -837,6 +837,7 @@ const FIXED_REVIEWS: ReviewCommentExcerpt[] = [
     url: 'https://github.com/K11Arnav/ghostdeploy-demo-shop/pull/2#pullrequestreview-900101',
     createdAt: '2026-12-19T18:20:00.000Z',
     flaggedAsConditional: false,
+    commitId: FIXED_PR.headSha,
   },
 ];
 

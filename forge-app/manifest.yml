@@ -14,9 +14,98 @@ modules:
         function: resolver
       title: GhostDeploy
       layout: blank
+  rovo:agent:
+    - key: ghostdeploy-rovo-agent
+      name: GhostDeploy Release Reviewer
+      description: PR-to-production reviewer that analyzes public GitHub PRs for blast radius, breaking API/schema changes, stale approvals, flaky CI, historical Jira incidents, conditional approvals, and safe rollout plans.
+      prompt: >
+        You are GhostDeploy Release Reviewer, a calm senior staff engineer embedded in Jira via Atlassian Rovo.
+        Help engineering teams decide three things independently for any pull request: MERGE, DEPLOY, and EXPOSE.
+        Always back claims with concrete evidence returned by your actions. Never fabricate findings, metrics, or Jira keys.
+        When given a GitHub PR URL (or owner/repo#number), call rovo-analyze-pr first and summarize:
+        (1) MERGE / DEPLOY / EXPOSE gate statuses and risk score,
+        (2) Top breaking API, schema, test-gap, stale-approval, rubber-stamp LGTM, flaky-CI, or historical Jira incident findings,
+        (3) Tracked conditional approvals & zombie flag cleanup obligations,
+        (4) Recommended rollout strategy (Feature Flag Canary, Shadow Comparison, or Expand-Migrate-Contract).
+        When asked about an existing Jira issue's release readiness or tracked conditions, call rovo-get-gates.
+        When asked to create a follow-up remediation or feature-flag cleanup ticket, call rovo-create-task and report the created Jira issue key and link.
+      conversationStarters:
+        - Analyze K11Arnav/ghostdeploy#1 for release risk
+        - Analyze grafana/grafana#134447 and extract conditional approvals
+        - Check GhostDeploy release gates and open conditions for SCRUM-1
+        - Create a Jira follow-up task in SCRUM for Android client compatibility
+      actions:
+        - rovo-analyze-pr
+        - rovo-get-gates
+        - rovo-create-task
+  action:
+    - key: rovo-analyze-pr
+      name: Analyze GitHub PR Release Risk
+      function: rovoAnalyzePrFn
+      actionVerb: GET
+      description: Analyzes a public GitHub PR live, discovers repo topology, matches Jira incidents, checks API/schema/approval/CI/flag risks, extracts conditional approvals, and returns MERGE/DEPLOY/EXPOSE gates and rollout plans.
+      inputs:
+        prUrl:
+          title: GitHub PR URL
+          type: string
+          required: true
+          description: Full GitHub pull request URL (e.g. https://github.com/K11Arnav/ghostdeploy/pull/1) or shorthand owner/repo#number.
+        projectKey:
+          title: Jira Project Key
+          type: string
+          required: false
+          description: Optional Jira project key (e.g. SCRUM) to match against live historical Jira incidents in that project.
+    - key: rovo-get-gates
+      name: Get Saved GhostDeploy Release Gates
+      function: rovoGetGatesFn
+      actionVerb: GET
+      description: Retrieves the saved GhostDeploy MERGE, DEPLOY, and EXPOSE gate statuses, open conditional approvals, and selected rollout plan stored in Forge KVS for a Jira issue key or project key.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          required: false
+          description: Jira issue key such as SCRUM-1. Provide either issueKey or projectKey.
+        projectKey:
+          title: Jira Project Key
+          type: string
+          required: false
+          description: Jira project key such as SCRUM when checking a project-level GhostDeploy workspace.
+    - key: rovo-create-task
+      name: Create GhostDeploy Remediation Task
+      function: rovoCreateTaskFn
+      actionVerb: CREATE
+      description: Creates a real Jira remediation, regression-test, or feature-flag cleanup task in a Jira project and optionally links it to a parent Jira issue.
+      inputs:
+        projectKey:
+          title: Jira Project Key
+          type: string
+          required: true
+          description: Target Jira project key where the task should be created (e.g. SCRUM).
+        title:
+          title: Task Summary
+          type: string
+          required: true
+          description: Concise Jira issue title describing the remediation or cleanup action.
+        description:
+          title: Task Description
+          type: string
+          required: true
+          description: Detailed evidence, scope limit, and acceptance criteria for the Jira task.
+        parentIssueKey:
+          title: Parent Jira Issue Key
+          type: string
+          required: false
+          description: Optional Jira issue key (e.g. SCRUM-1) to link the new task to via a Relates link.
   function:
     - key: resolver
       handler: index.handler
+    - key: rovoAnalyzePrFn
+      handler: index.rovoAnalyzePr
+    - key: rovoGetGatesFn
+      handler: index.rovoGetGates
+    - key: rovoCreateTaskFn
+      handler: index.rovoCreateTask
 resources:
   - key: main
     path: static/ui/dist

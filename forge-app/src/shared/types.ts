@@ -31,6 +31,10 @@ export interface PullRequestSummary {
     conclusion: string;
     url?: string;
   }>;
+  /** Check names that failed/timed out/cancelled on one run and succeeded on another. */
+  flakyChecks?: string[];
+  /** Number of check runs whose conclusion was `skipped`. */
+  skippedChecksCount?: number;
   dataSource: 'live-github' | 'fallback-snapshot';
   fetchedAt: string;
 }
@@ -103,6 +107,8 @@ export interface ReleaseCondition {
   origin: 'inferred-from-review' | 'inferred-from-diff' | 'manual';
   confirmed: boolean;
   satisfied: boolean;
+  /** Post-rollout obligation (e.g. feature-flag sunset) that does not block exposure itself. */
+  postRollout?: boolean;
   linkedJiraKey?: string;
 }
 
@@ -167,6 +173,8 @@ export interface ReviewCommentExcerpt {
   url: string;
   createdAt: string;
   flaggedAsConditional: boolean;
+  /** Commit SHA the review was submitted against (GitHub `review.commit_id`). */
+  commitId?: string;
 }
 
 export interface JiraContextInfo {

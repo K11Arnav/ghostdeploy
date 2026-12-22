@@ -137,6 +137,7 @@ interface GhReview {
   body?: string | null;
   html_url?: string;
   submitted_at?: string;
+  commit_id?: string;
 }
 
 interface GhIssueComment {
@@ -158,9 +159,13 @@ interface GhCheckRunsResponse {
   check_runs?: GhCheckRun[];
 }
 
+const FLAKY_FAILURE_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled']);
+
 function summarizeChecks(runs: GhCheckRun[]): {
   ciStatus: PullRequestSummary['ciStatus'];
   ciChecks: PullRequestSummary['ciChecks'];
+  flakyChecks: string[];
+  skippedChecksCount: number;
 } {
   const normalized = runs.map((run) => ({
     name: run.name ?? 'check',
@@ -177,22 +182,41 @@ function summarizeChecks(runs: GhCheckRun[]): {
   else if (hasPending) ciStatus = 'pending';
   else if (hasSuccess) ciStatus = 'passing';
 
+  // Detect retried checks: a single check name appears in multiple runs where
+  // at least one attempt failed/timed out/cancelled and another succeeded.
+  const conclusionsByName = new Map<string, Set<string>>();
+  for (const check of normalized) {
+    const bucket = conclusionsByName.get(check.name) ?? new Set<string>();
+    bucket.add(check.conclusion);
+    conclusionsByName.set(check.name, bucket);
+  }
+  const flakyChecks: string[] = [];
+  for (const [name, conclusions] of conclusionsByName) {
+    const hadFailure = [...conclusions].some((conclusion) => FLAKY_FAILURE_CONCLUSIONS.has(conclusion));
+    const hadSuccess = conclusions.has('success');
+    if (hadFailure && hadSuccess) flakyChecks.push(name);
+  }
+  const skippedChecksCount = normalized.filter((c) => c.conclusion === 'skipped').length;
+
   const meaningful = normalized.filter((c) => c.conclusion !== 'skipped');
   const ciChecks = (meaningful.length > 0 ? meaningful : normalized).slice(0, 12);
 
-  return { ciStatus, ciChecks };
+  return { ciStatus, ciChecks, flakyChecks, skippedChecksCount };
 }
 
 function toReviewExcerpt(review: GhReview): ReviewCommentExcerpt | null {
   const body = (review.body ?? '').trim();
-  if (!body) return null;
+  const state = (review.state ?? 'COMMENTED').toUpperCase();
+  // Keep empty-body approvals so stale-approval and rubber-stamp checks can see them.
+  if (!body && state !== 'APPROVED') return null;
   return {
     author: review.user?.login ?? 'unknown',
-    state: (review.state ?? 'COMMENTED').toUpperCase(),
+    state,
     body,
     url: review.html_url ?? '',
     createdAt: review.submitted_at ?? new Date().toISOString(),
     flaggedAsConditional: false,
+    ...(review.commit_id ? { commitId: review.commit_id } : {}),
   };
 }
 
@@ -1474,7 +1498,7 @@ export async function fetchPrSnapshot(
       serviceGraph = cachedManifest;
     }
 
-    const { ciStatus, ciChecks } = summarizeChecks(checkRuns?.check_runs ?? []);
+    const { ciStatus, ciChecks, flakyChecks, skippedChecksCount } = summarizeChecks(checkRuns?.check_runs ?? []);
 
     const summary: PullRequestSummary = {
       url: pr.html_url ?? buildLiveUrl(owner, repo, number),
@@ -1494,6 +1518,8 @@ export async function fetchPrSnapshot(
       deletions: pr.deletions ?? normalizedFiles.reduce((sum, file) => sum + file.deletions, 0),
       ciStatus,
       ciChecks,
+      ...(flakyChecks.length > 0 ? { flakyChecks } : {}),
+      ...(skippedChecksCount > 0 ? { skippedChecksCount } : {}),
       dataSource: 'live-github',
       fetchedAt: new Date().toISOString(),
     };
