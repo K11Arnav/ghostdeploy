@@ -1,9 +1,11 @@
 /**
  * pricing-engine service.
  *
- * All monetary values are integer minor units (for example 1999 is $19.99).
- * The clean order is: subtotal -> tax -> coupon discount -> total.
+ * INC-291 regression: the discount is rounded BEFORE the tax base is
+ * computed, so tax is charged on the discounted amount.
  */
+
+import { featureFlags } from "../../config/featureFlags.ts";
 
 export interface PricingInput {
   /** Subtotal in integer minor units. */
@@ -23,9 +25,7 @@ export interface PriceBreakdown {
   appliedCoupon: string | null;
   discountAmount: number;
   taxAmount: number;
-  /** Subtotal minus the coupon discount, plus tax. */
   total: number;
-  /** Alias of total, kept for downstream consumers. */
   finalPrice: number;
 }
 
@@ -71,6 +71,10 @@ function resolveCoupon(input: PricingInput, subtotal: number): { appliedCoupon: 
   if (!coupon || !isCouponActive(coupon)) {
     return { appliedCoupon: null, discountAmount: 0 };
   }
+  if (coupon.dynamic && !featureFlags.enableDynamicCoupons) {
+    // Dynamic coupons are gated behind the enableDynamicCoupons flag.
+    return { appliedCoupon: null, discountAmount: 0 };
+  }
   return {
     appliedCoupon: coupon.code,
     // Discount is capped at the subtotal.
@@ -85,10 +89,11 @@ export function calculatePrice(input: PricingInput): PriceBreakdown {
 
   const { appliedCoupon, discountAmount } = resolveCoupon(input, subtotal);
 
-  // Clean order: tax is computed on the pre-discount subtotal,
-  // then the coupon discount is applied.
-  const taxAmount = input.applyTax === false ? 0 : Math.round(subtotal * taxRateFor(currency));
-  const total = subtotal - discountAmount + taxAmount;
+  // INC-291 (buggy): the discount is rounded before the tax base is
+  // computed, so tax is charged on the discounted amount.
+  const taxBase = subtotal - discountAmount;
+  const taxAmount = input.applyTax === false ? 0 : Math.round(taxBase * taxRateFor(currency));
+  const total = taxBase + taxAmount;
 
   return {
     price: subtotal,

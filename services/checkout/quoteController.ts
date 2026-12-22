@@ -1,7 +1,7 @@
 import { calculatePrice } from "../pricing/calculatePrice.ts";
 
 export interface Quote {
-  price: number;
+  finalPrice: number;
   currency: string;
   appliedCoupon: string | null;
   taxAmount: number;
@@ -24,7 +24,7 @@ export function quoteOrder(input: QuoteInput): Quote {
   });
 
   return {
-    price: breakdown.total,
+    finalPrice: breakdown.total,
     currency: breakdown.currency,
     appliedCoupon: breakdown.appliedCoupon,
     taxAmount: breakdown.taxAmount
