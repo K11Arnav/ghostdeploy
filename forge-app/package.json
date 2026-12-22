@@ -1,0 +1,21 @@
+{
+  "name": "ghostdeploy",
+  "version": "1.0.0",
+  "description": "GhostDeploy - Pre-merge intelligence, conditional approval tracking, and rollout rehearsal for Jira",
+  "private": true,
+  "scripts": {
+    "build:ui": "cd static/ui && npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "npx tsx --test src/analyzer/__tests__/engine.test.ts"
+  },
+  "dependencies": {
+    "@forge/api": "^6.1.1",
+    "@forge/kvs": "^1.1.0",
+    "@forge/resolver": "^1.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
