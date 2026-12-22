@@ -1,0 +1,39 @@
+modules:
+  jira:issuePanel:
+    - key: ghostdeploy-issue-panel
+      resource: main
+      resolver:
+        function: resolver
+      viewportSize: xlarge
+      title: GhostDeploy
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  jira:projectPage:
+    - key: ghostdeploy-project-page
+      resource: main
+      resolver:
+        function: resolver
+      title: GhostDeploy
+      layout: blank
+  function:
+    - key: resolver
+      handler: index.handler
+resources:
+  - key: main
+    path: static/ui/dist
+permissions:
+  scopes:
+    - read:jira-work
+    - write:jira-work
+    - storage:app
+  external:
+    fetch:
+      backend:
+        - address: https://api.github.com
+        - address: https://raw.githubusercontent.com
+  content:
+    styles:
+      - unsafe-inline
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/f2e11f3a-791b-4800-a185-cf9bc18a14a4
