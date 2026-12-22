@@ -1,9 +1,9 @@
 # GhostDeploy Demo & Devpost Submission
 
 This document contains everything needed to submit the Codegeist 2026 Devpost
-entry: the exact 3.5-minute YouTube demo video script, the ready-to-paste
-Devpost submission copy, and the 3-command GitHub push & PR creation
-checklist.
+entry: the exact 3:55-minute (235 s) YouTube demo video script (still safely
+under the 5:00 Codegeist maximum), the ready-to-paste Devpost submission
+copy, and the 3-command GitHub push & PR creation checklist.
 
 The demo repository lives at:
 
@@ -14,9 +14,9 @@ The GhostDeploy Forge app (manifest + UI) lives next to it in
 
 ---
 
-# Part 1: 3.5-minute YouTube demo video script
+# Part 1: 3:55-minute YouTube demo video script
 
-Total runtime: **3 minutes 30 seconds (3:30 / 210 seconds)**.
+Total runtime: **3 minutes 55 seconds (3:55 / 235 seconds)**.
 
 Scenes are cumulative. Each scene lists the on-screen action, the exact click
 (or keystrokes), and the voiceover lines. The voiceover is what gets recorded;
@@ -33,6 +33,7 @@ the on-screen actions are the click path to rehearse.
 | 7 | Real Grafana #134447 Live PR Demo | 2:10 – 2:40 | 30 s |
 | 8 | One-Click Jira Remediation Task | 2:40 – 3:00 | 20 s |
 | 9 | Fixing PR & Gates Turning Green | 3:00 – 3:30 | 30 s |
+| 10 | Native Rovo Agent (Rovo Chat) | 3:30 – 3:55 | 25 s |
 
 ---
 
@@ -151,6 +152,17 @@ the on-screen actions are the click path to rehearse.
   - "The migration adds the column instead of renaming it."
   - "The flag defaults to off, and the gates turn green."
 
+## Scene 10 — Native Rovo Agent (3:30 – 3:55)
+
+- **On screen:** Jira issue view with the GhostDeploy issue panel open, then the Rovo Chat panel.
+- **Exact clicks:**
+  1. Open the Rovo Chat (Rovo icon / agent pane).
+  2. Ask: "GhostDeploy Release Reviewer, analyze https://github.com/grafana/grafana/pull/134447".
+  3. Ask: "Create a Jira follow-up task in SCRUM for Android client compatibility".
+- **Voiceover (25 s):**
+  - "The GhostDeploy Release Reviewer runs as a native Rovo agent: no extra frontend."
+  - "It calls rovo-analyze-pr, returns the gate verdicts and findings, and can call rovo-create-task to open a real Jira follow-up."
+
 ---
 
 # Part 2: Devpost submission copy
@@ -160,6 +172,11 @@ Paste the following into the Devpost submission form.
 ## Tagline
 
 **Simulate a breaking e-commerce PR before it ships — blast radius, gates, rollout rehearsal and Jira remediation in one click.**
+
+## Category & Bonus Prizes
+
+- **Category:** Apps for Software Teams.
+- **Bonus Prize (claim):** Best Agents using Rovo (official rules: Best Agents - Rovo/Assignable agents), with evidence in `ghostdeploy/manifest.yml`: the rovo:agent module (key `ghostdeploy-rovo-agent`, name "GhostDeploy Release Reviewer") and the Rovo actions `rovo-analyze-pr`, `rovo-get-gates`, `rovo-create-task`.
 
 ## Inspiration
 
@@ -178,6 +195,10 @@ Paste the following into the Devpost submission form.
 
 - **Repo manifest:** `.ghostdeploy.json` declares services, owners,
   consumers and file path mappings for a multi-service e-commerce shop.
+- **Auto-Generated `.ghostdeploy.json`:** GhostDeploy auto-discovers repo
+  topology (`.ghostdeploy.json`, CODEOWNERS, `package.json`,
+  `pnpm-workspace.yaml`, `docker-compose.yml`, `go.mod`) or synthesizes the
+  service graph, and the UI offers a 1-click **Copy .ghostdeploy.json**.
 - **Blast radius:** maps changed files to affected services, clients and
   databases.
 - **Gate decisions:** Merge / Deploy / Expose verdicts with blockers.
@@ -190,6 +211,12 @@ Paste the following into the Devpost submission form.
   triggers.
 - **One-click Jira remediation task:** creates a Jira task from a
   conditional approval.
+- **7 Real-World Pain-Point Detectors:** Contract Watchlist, Schema Guard,
+  Pricing Edge Cases, Feature-Flag Lifecycle (incl. Zombie Feature Flags),
+  Stale Approvals, Rubber-Stamp LGTM, Flaky CI Retries.
+- **Native Rovo Release Reviewer Agent:** `rovo:agent` (agent name
+  "GhostDeploy Release Reviewer") with the Rovo actions
+  `rovo-analyze-pr`, `rovo-get-gates`, `rovo-create-task`.
 - **Live demo repo:** `sample-ecommerce-repo` with a clean baseline on
   `main`, a breaking PR branch `feat/pricing-refactor-v2`, and a safe fix
   branch `fix/pricing-refactor-safe`.
@@ -199,8 +226,12 @@ Paste the following into the Devpost submission form.
 - Built on the **Atlassian Forge** platform (manifest with the
   `jira:issuePanel` and `jira:projectPage` modules, a Node.js function
   resolver, and the Forge UI).
+- The manifest (`ghostdeploy/manifest.yml`) also declares the `rovo:agent`
+  module (agent name "GhostDeploy Release Reviewer") and the Rovo actions
+  `rovo-analyze-pr`, `rovo-get-gates`, `rovo-create-task`.
 - Uses Forge **issue panel** and **project page** to embed GhostDeploy
-  analysis directly in Jira.
+  analysis directly in Jira. The `rovo:agent` native Rovo Chat agent needs
+  no extra frontend.
 - Uses GitHub as the data source for PRs, reviews and the real Grafana
   incident, with a fallback snapshot when GitHub is unreachable.
 - The sample repo is plain TypeScript + SQL so judges can reproduce the
@@ -212,7 +243,7 @@ Paste the following into the Devpost submission form.
   needed to demo blast radius, contracts and migrations.
 - Encoding the INC-291 rounding bug and the Grafana #134447 incident in a
   way that is visible in the demo without a real production environment.
-- Keeping the demo under 5 minutes for the YouTube video.
+- Keeping the demo at 3:55 (under the 5:00 Codegeist maximum) for the YouTube video.
 
 ## Accomplishments
 
