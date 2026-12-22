@@ -1,0 +1,38 @@
+{
+  "repo": "ghostdeploy-demo-shop",
+  "defaultBranch": "main",
+  "services": [
+    {
+      "id": "pricing-engine",
+      "owner": "Checkout Team",
+      "paths": ["services/pricing/**"],
+      "consumers": ["checkout-api", "cart-service", "subscription-renewals"]
+    },
+    {
+      "id": "checkout-api",
+      "owner": "Checkout Team",
+      "paths": ["services/checkout/**"],
+      "consumers": ["checkout-web", "android-app-v4.2", "ios-app-v5.1", "invoice-worker"]
+    },
+    {
+      "id": "account-db",
+      "owner": "Platform Data Team",
+      "paths": ["migrations/**"],
+      "consumers": ["checkout-api", "subscription-renewals", "reporting-etl"]
+    }
+  ],
+  "owners": {
+    "Checkout Team": ["pricing-engine", "checkout-api"],
+    "Platform Data Team": ["account-db"]
+  },
+  "consumers": [
+    "checkout-api",
+    "cart-service",
+    "subscription-renewals",
+    "checkout-web",
+    "android-app-v4.2",
+    "ios-app-v5.1",
+    "invoice-worker",
+    "reporting-etl"
+  ]
+}
