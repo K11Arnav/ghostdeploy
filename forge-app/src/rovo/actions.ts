@@ -1,11 +1,15 @@
 import { analyzePullRequest, recomputeGates } from '../analyzer/engine';
 import { parsePullRequestInput, resolvePullRequestSnapshot } from '../analyzer/github';
-import { createRemediationIssue, searchProjectIncidents } from '../jira/client';
+import { createRemediationIssue, searchProjectIncidents, verifyJiraAccess } from '../jira/client';
 import {
+  applyStoredUserState,
+  buildStoredState,
   contextStorageKey,
   loadRepoManifestCache,
+  loadSeededIncidentsCount,
   loadStoredState,
   saveRepoManifestCache,
+  saveStoredState,
 } from '../storage/store';
 import type { AnalysisReport, Finding, ReleaseCondition, ReviewCommentExcerpt } from '../shared/types';
 
@@ -36,6 +40,17 @@ function readString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
 }
 
+function contextIssueKey(context: unknown): string | undefined {
+  const ctx = asRecord(context);
+  const extension = asRecord(ctx.extension);
+  return (
+    readString(extension.issueKey) ??
+    readString(asRecord(extension.issue).key) ??
+    readString(ctx.issueKey) ??
+    readString(asRecord(ctx.issue).key)
+  );
+}
+
 function contextProjectKey(context: unknown): string | undefined {
   const ctx = asRecord(context);
   const extension = asRecord(ctx.extension);
@@ -51,6 +66,11 @@ function contextSiteUrl(context: unknown): string | undefined {
   const ctx = asRecord(context);
   const extension = asRecord(ctx.extension);
   return readString(ctx.siteUrl) ?? readString(extension.siteUrl);
+}
+
+function sanitizeAndTruncate(text: string, maxLen: number): string {
+  const cleaned = text.replace(/[\u0000-\u001F\u007F]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned.length <= maxLen ? cleaned : `${cleaned.slice(0, maxLen - 1)}…`;
 }
 
 function compactPr(pr: AnalysisReport['pr']) {
@@ -71,6 +91,8 @@ function compactFinding(finding: Finding) {
     category: finding.category,
     severity: finding.severity,
     title: finding.title,
+    file: finding.file ?? null,
+    evidence: sanitizeAndTruncate(finding.evidence, 240),
     blocksStage: finding.blocksStage,
     recommendation: finding.recommendation,
     confidence: finding.confidence,
@@ -95,7 +117,7 @@ function compactReview(review: ReviewCommentExcerpt) {
   return {
     author: review.author,
     state: review.state,
-    body: review.body,
+    body: sanitizeAndTruncate(review.body, 300),
     url: review.url,
     createdAt: review.createdAt,
     commitId: review.commitId ?? null,
@@ -105,7 +127,8 @@ function compactReview(review: ReviewCommentExcerpt) {
 /**
  * Rovo action `rovo-analyze-pr`: fetches a public GitHub PR live (with repo
  * manifest cache + preset fallback), matches live Jira incidents when a project
- * key is supplied, and returns a concise, high-signal release-risk summary.
+ * key is supplied, syncs with Forge KVS, and returns a concise, high-signal
+ * release-risk summary.
  */
 export async function rovoAnalyzePr(payload: unknown, context?: unknown) {
   const input = unwrapPayload(payload);
@@ -116,24 +139,59 @@ export async function rovoAnalyzePr(payload: unknown, context?: unknown) {
     throw new Error('Provide a GitHub pull request URL, e.g. https://github.com/owner/repo/pull/123.');
   }
 
-  const projectKey = readString(input.projectKey) ?? contextProjectKey(eventContext);
+  const issueKey = readString(input.issueKey) ?? readString(input.key) ?? contextIssueKey(eventContext);
+  const projectKey =
+    readString(input.projectKey) ??
+    (issueKey ? issueKey.split('-')[0] : undefined) ??
+    contextProjectKey(eventContext);
   const siteUrl = readString(input.siteUrl) ?? contextSiteUrl(eventContext);
 
-  const ref = parsePullRequestInput(prUrl);
-  const cachedManifest = ref ? await loadRepoManifestCache(ref.owner, ref.repo) : null;
-  const snapshot = await resolvePullRequestSnapshot(prUrl, cachedManifest);
-  if (ref && snapshot.serviceGraph) {
-    await saveRepoManifestCache(ref.owner, ref.repo, snapshot.serviceGraph);
+  const hasJiraTarget = Boolean(issueKey || projectKey);
+  let jiraAuthorized = false;
+  let jiraAccessDenied = false;
+  if (hasJiraTarget) {
+    const access = await verifyJiraAccess({ issueKey, projectKey });
+    jiraAuthorized = access.allowed;
+    jiraAccessDenied = !access.allowed;
   }
 
-  const jiraIssues = projectKey ? await searchProjectIncidents(projectKey, siteUrl) : [];
-  const report = analyzePullRequest({
+  const jiraContext = jiraAuthorized
+    ? {
+        ...(issueKey ? { issueKey } : {}),
+        ...(projectKey ? { projectKey } : {}),
+        ...(siteUrl ? { siteUrl } : {}),
+        isProjectPage: !issueKey && Boolean(projectKey),
+      }
+    : { isProjectPage: false };
+  const storageKey = jiraAuthorized ? contextStorageKey(jiraContext) : null;
+
+  const ref = parsePullRequestInput(prUrl);
+  const [snapshot, jiraIssues, stored] = await Promise.all([
+    (async () => {
+      const cachedManifest = ref ? await loadRepoManifestCache(ref.owner, ref.repo) : null;
+      const resolved = await resolvePullRequestSnapshot(prUrl, cachedManifest);
+      if (ref && resolved.serviceGraph) {
+        await saveRepoManifestCache(ref.owner, ref.repo, resolved.serviceGraph);
+      }
+      return resolved;
+    })(),
+    jiraAuthorized && projectKey ? searchProjectIncidents(projectKey, siteUrl) : Promise.resolve([]),
+    storageKey ? loadStoredState(storageKey) : Promise.resolve(null),
+  ]);
+
+  const fresh = analyzePullRequest({
     snapshot,
-    jiraContext: projectKey
-      ? { projectKey, siteUrl, isProjectPage: true }
-      : { isProjectPage: false },
+    jiraContext,
     jiraIssues,
   });
+  const report = storageKey ? applyStoredUserState(fresh, stored) : fresh;
+  report.jiraContext = jiraContext;
+  recomputeGates(report);
+
+  if (storageKey) {
+    const seededCount = await loadSeededIncidentsCount(storageKey);
+    await saveStoredState(buildStoredState(report, storageKey, seededCount));
+  }
 
   const recommendedPlan =
     report.rolloutPlans.find((plan) => plan.recommended) ??
@@ -141,6 +199,13 @@ export async function rovoAnalyzePr(payload: unknown, context?: unknown) {
     report.rolloutPlans[0];
 
   return {
+    ...(jiraAccessDenied
+      ? {
+          jiraAuthorized: false,
+          jiraAccessNotice:
+            'Access denied for the supplied Jira issue or project; skipped Jira incident lookup and workspace persistence.',
+        }
+      : {}),
     pr: {
       ...compactPr(report.pr),
       skippedChecksCount: report.pr.skippedChecksCount ?? 0,
@@ -191,7 +256,7 @@ export async function rovoAnalyzePr(payload: unknown, context?: unknown) {
           combinedRolloutSequence: report.combinedRolloutSequence,
         }
       : null,
-    reviewComments: report.reviewComments.map(compactReview),
+    reviewComments: report.reviewComments.slice(0, 8).map(compactReview),
   };
 }
 
@@ -213,6 +278,15 @@ export async function rovoGetGates(payload: unknown, context?: unknown) {
     return {
       found: false,
       message: 'Provide either an issueKey (e.g. SCRUM-1) or a projectKey (e.g. SCRUM) to load saved GhostDeploy gates.',
+    };
+  }
+
+  const access = await verifyJiraAccess({ issueKey, projectKey });
+  if (!access.allowed) {
+    return {
+      found: false,
+      authorized: false,
+      message: 'Access denied: you do not have permission to view this Jira issue or project.',
     };
   }
 
@@ -292,11 +366,38 @@ export async function rovoCreateTask(payload: unknown, context?: unknown) {
     description,
   });
 
+  // Sync created task back into any existing KVS report for the issue or project.
+  const access = await verifyJiraAccess({ issueKey: parentIssueKey, projectKey });
+  if (access.allowed) {
+    const candidateKeys = [
+      ...(parentIssueKey ? [contextStorageKey({ issueKey: parentIssueKey, projectKey, isProjectPage: false })] : []),
+      contextStorageKey({ projectKey, isProjectPage: true }),
+    ];
+    for (const storageKey of candidateKeys) {
+      const stored = await loadStoredState(storageKey);
+      if (!stored?.report) continue;
+      const report = JSON.parse(JSON.stringify(stored.report)) as AnalysisReport;
+      if (!report.createdTasks.some((task) => task.jiraKey === created.jiraKey)) {
+        report.createdTasks.push({
+          jiraKey: created.jiraKey,
+          summary: title,
+          url: created.url,
+          fromId: 'rovo',
+          createdAt: new Date().toISOString(),
+        });
+      }
+      recomputeGates(report);
+      await saveStoredState(buildStoredState(report, storageKey, stored.seededIncidentsCount));
+      break;
+    }
+  }
+
   return {
     created: true,
     jiraKey: created.jiraKey,
     url: created.url,
     projectKey,
-    linkedTo: parentIssueKey ?? null,
+    linkedTo: created.linked ? (parentIssueKey ?? null) : null,
+    linkFailed: Boolean(parentIssueKey && !created.linked),
   };
 }

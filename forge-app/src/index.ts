@@ -122,6 +122,16 @@ async function persistReport(report: AnalysisReport, storageKey: string): Promis
   await saveStoredState(buildStoredState(report, storageKey, seeded));
 }
 
+async function fetchPullRequestSnapshot(prUrl: string) {
+  const ref = parsePullRequestInput(prUrl);
+  const cachedManifest = ref ? await loadRepoManifestCache(ref.owner, ref.repo) : null;
+  const snapshot = await resolvePullRequestSnapshot(prUrl, cachedManifest);
+  if (ref && snapshot.serviceGraph) {
+    await saveRepoManifestCache(ref.owner, ref.repo, snapshot.serviceGraph);
+  }
+  return snapshot;
+}
+
 /**
  * Fetches the PR (live GitHub, preset fallback), runs the deterministic engine
  * with current Jira incident history and re-applies persisted user decisions
@@ -131,14 +141,10 @@ async function analyzeWithContext(
   jiraContext: JiraContextInfo,
   prUrl: string,
   stored: StoredWorkspaceState | null,
-  jiraIssues: JiraIncidentInput[]
+  jiraIssues: JiraIncidentInput[],
+  preloadedSnapshot?: Awaited<ReturnType<typeof resolvePullRequestSnapshot>>
 ): Promise<AnalysisReport> {
-  const ref = parsePullRequestInput(prUrl);
-  const cachedManifest = ref ? await loadRepoManifestCache(ref.owner, ref.repo) : null;
-  const snapshot = await resolvePullRequestSnapshot(prUrl, cachedManifest);
-  if (ref && snapshot.serviceGraph) {
-    await saveRepoManifestCache(ref.owner, ref.repo, snapshot.serviceGraph);
-  }
+  const snapshot = preloadedSnapshot ?? (await fetchPullRequestSnapshot(prUrl));
   const fresh = analyzePullRequest({ snapshot, jiraContext, jiraIssues });
   const report = applyStoredUserState(fresh, stored);
   report.jiraContext = jiraContext;
@@ -204,11 +210,14 @@ resolver.define<AnalyzePrPayload, AnalysisReport>('analyzePr', async ({ payload,
     throw new Error('Provide a GitHub pull request URL, e.g. https://github.com/owner/repo/pull/123.');
   }
 
-  const jiraIssues = jiraContext.projectKey
-    ? await searchProjectIncidents(jiraContext.projectKey, jiraContext.siteUrl)
-    : [];
-  const stored = await loadStoredState(storageKey);
-  const report = await analyzeWithContext(jiraContext, prUrl, stored, jiraIssues);
+  const [jiraIssues, stored, snapshot] = await Promise.all([
+    jiraContext.projectKey
+      ? searchProjectIncidents(jiraContext.projectKey, jiraContext.siteUrl)
+      : Promise.resolve([]),
+    loadStoredState(storageKey),
+    fetchPullRequestSnapshot(prUrl),
+  ]);
+  const report = await analyzeWithContext(jiraContext, prUrl, stored, jiraIssues, snapshot);
   await persistReport(report, storageKey);
   return report;
 });

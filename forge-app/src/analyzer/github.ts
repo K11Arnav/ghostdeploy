@@ -16,6 +16,8 @@ const GITHUB_HEADERS: Record<string, string> = {
 
 const API_BASE = 'https://api.github.com';
 const RAW_BASE = 'https://raw.githubusercontent.com';
+const GITHUB_API_TIMEOUT_MS = 8000;
+const GITHUB_RAW_TIMEOUT_MS = 5000;
 
 const FAILED_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure', 'stale']);
 const PENDING_CONCLUSIONS = new Set(['', 'pending', 'queued', 'in_progress', 'waiting', 'requested']);
@@ -65,19 +67,35 @@ class GitHubFetchError extends Error {
   constructor(
     message: string,
     readonly status: number,
-    readonly rateLimited: boolean
+    readonly rateLimited: boolean,
+    readonly timedOut = false
   ) {
     super(message);
     this.name = 'GitHubFetchError';
   }
 }
 
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function githubGetJson<T>(path: string, allowNotFound = false): Promise<T | null> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE}${path}`, { headers: GITHUB_HEADERS });
+    response = await fetchWithTimeout(`${API_BASE}${path}`, { headers: GITHUB_HEADERS }, GITHUB_API_TIMEOUT_MS);
   } catch (error) {
-    throw new GitHubFetchError(`GitHub request failed: ${(error as Error).message}`, 0, false);
+    const err = error as { name?: string; message?: string };
+    const timedOut = err?.name === 'AbortError' || err?.name === 'TimeoutError';
+    const message = timedOut
+      ? `GitHub API request timed out after ${GITHUB_API_TIMEOUT_MS}ms for ${path}`
+      : `GitHub request failed: ${err?.message ?? String(error)}`;
+    throw new GitHubFetchError(message, 0, false, timedOut);
   }
 
   if (response.status === 404 && allowNotFound) {
@@ -148,10 +166,13 @@ interface GhIssueComment {
 }
 
 interface GhCheckRun {
+  id?: number;
   name?: string;
   status?: string;
   conclusion?: string | null;
   html_url?: string;
+  started_at?: string | null;
+  completed_at?: string | null;
 }
 
 interface GhCheckRunsResponse {
@@ -168,38 +189,59 @@ function summarizeChecks(runs: GhCheckRun[]): {
   skippedChecksCount: number;
 } {
   const normalized = runs.map((run) => ({
+    id: typeof run.id === 'number' ? run.id : -1,
     name: run.name ?? 'check',
     conclusion: (run.conclusion ?? run.status ?? 'unknown').toLowerCase(),
     url: run.html_url,
+    timestamp: run.completed_at ?? run.started_at ?? '',
   }));
 
-  const hasFailure = normalized.some((c) => FAILED_CONCLUSIONS.has(c.conclusion));
-  const hasPending = normalized.some((c) => PENDING_CONCLUSIONS.has(c.conclusion));
-  const hasSuccess = normalized.some((c) => c.conclusion === 'success' || c.conclusion === 'neutral');
-
-  let ciStatus: PullRequestSummary['ciStatus'] = 'unknown';
-  if (hasFailure) ciStatus = 'failing';
-  else if (hasPending) ciStatus = 'pending';
-  else if (hasSuccess) ciStatus = 'passing';
-
-  // Detect retried checks: a single check name appears in multiple runs where
-  // at least one attempt failed/timed out/cancelled and another succeeded.
+  // Detect retried checks across ALL runs returned by `filter=all`: a single check
+  // name appears in multiple runs where at least one attempt failed/timed out/cancelled
+  // and another succeeded.
   const conclusionsByName = new Map<string, Set<string>>();
+  const latestByName = new Map<string, (typeof normalized)[number]>();
   for (const check of normalized) {
     const bucket = conclusionsByName.get(check.name) ?? new Set<string>();
     bucket.add(check.conclusion);
     conclusionsByName.set(check.name, bucket);
+
+    const existing = latestByName.get(check.name);
+    if (!existing) {
+      latestByName.set(check.name, check);
+    } else if (check.timestamp && existing.timestamp && check.timestamp !== existing.timestamp) {
+      if (check.timestamp > existing.timestamp) latestByName.set(check.name, check);
+    } else if (check.id >= 0 && existing.id >= 0 && check.id !== existing.id) {
+      if (check.id > existing.id) latestByName.set(check.name, check);
+    } else {
+      latestByName.set(check.name, check);
+    }
   }
+
   const flakyChecks: string[] = [];
   for (const [name, conclusions] of conclusionsByName) {
     const hadFailure = [...conclusions].some((conclusion) => FLAKY_FAILURE_CONCLUSIONS.has(conclusion));
     const hadSuccess = conclusions.has('success');
     if (hadFailure && hadSuccess) flakyChecks.push(name);
   }
-  const skippedChecksCount = normalized.filter((c) => c.conclusion === 'skipped').length;
 
-  const meaningful = normalized.filter((c) => c.conclusion !== 'skipped');
-  const ciChecks = (meaningful.length > 0 ? meaningful : normalized).slice(0, 12);
+  // Compute overall CI status and displayed check list from the latest run per check name
+  // so a retried check that subsequently passed does not falsely report CI as failing.
+  const latestRuns = [...latestByName.values()].map(({ name, conclusion, url }) => ({ name, conclusion, url }));
+
+  const hasFailure = latestRuns.some((c) => FAILED_CONCLUSIONS.has(c.conclusion));
+  const hasPending = latestRuns.some((c) => PENDING_CONCLUSIONS.has(c.conclusion));
+  const hasSuccess = latestRuns.some((c) => c.conclusion === 'success' || c.conclusion === 'neutral');
+
+  let ciStatus: PullRequestSummary['ciStatus'] = 'unknown';
+  if (hasFailure) ciStatus = 'failing';
+  else if (hasPending) ciStatus = 'pending';
+  else if (hasSuccess) ciStatus = 'passing';
+
+  const skippedChecksCount = latestRuns.filter((c) => c.conclusion === 'skipped').length;
+
+  const meaningful = latestRuns.filter((c) => c.conclusion !== 'skipped');
+  const ciChecks = (meaningful.length > 0 ? meaningful : latestRuns).slice(0, 12);
 
   return { ciStatus, ciChecks, flakyChecks, skippedChecksCount };
 }
@@ -240,6 +282,8 @@ interface RawRepoConsumerEntry {
   owner?: string;
   version?: string;
   dependsOn?: string[];
+  paths?: string[];
+  affectedFiles?: string[];
   evidence?: string;
   source?: string;
   reason?: string;
@@ -251,8 +295,25 @@ interface RawRepoServiceEntry {
   kind?: 'changed' | 'service' | 'client' | 'database' | 'worker';
   owner?: string;
   paths?: string[];
+  affectedFiles?: string[];
   reason?: string;
   consumers?: Array<string | RawRepoConsumerEntry>;
+}
+
+function normalizeManifestPaths(...lists: Array<unknown>): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (typeof item !== 'string') continue;
+      const cleaned = item.trim().replace(/^\.\/+/, '').replace(/^\/+/, '');
+      if (!cleaned || seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      result.push(cleaned);
+    }
+  }
+  return result;
 }
 
 function formatManifestLabel(id: string): string {
@@ -273,7 +334,15 @@ function isWorkerLike(id: string): boolean {
 
 function normalizeServiceGraphManifest(raw: Record<string, unknown>): ServiceGraphManifest {
   if (Array.isArray(raw.nodes) || Array.isArray(raw.edges) || Array.isArray(raw.clients)) {
-    return raw as ServiceGraphManifest;
+    const manifest = raw as ServiceGraphManifest;
+    if (Array.isArray(raw.nodes)) {
+      const normalizedNodes = (raw.nodes as Array<BlastNode & { paths?: string[] }>).map((node) => {
+        const mergedPaths = normalizeManifestPaths(node.affectedFiles, node.paths);
+        return mergedPaths.length > 0 ? { ...node, affectedFiles: mergedPaths } : { ...node };
+      });
+      return { ...manifest, nodes: normalizedNodes };
+    }
+    return manifest;
   }
   const services = Array.isArray(raw.services) ? (raw.services as RawRepoServiceEntry[]) : [];
   const topConsumers = Array.isArray(raw.consumers)
@@ -305,6 +374,7 @@ function normalizeServiceGraphManifest(raw: Record<string, unknown>): ServiceGra
         : /db|database|sql/i.test(svc.id)
           ? 'database'
           : 'changed';
+    const svcPaths = normalizeManifestPaths(svc.affectedFiles, svc.paths);
     nodes.push({
       id: svc.id,
       label: svc.label ?? formatManifestLabel(svc.id),
@@ -312,8 +382,8 @@ function normalizeServiceGraphManifest(raw: Record<string, unknown>): ServiceGra
       owner: svc.owner ?? 'Engineering',
       risk: svc.kind === 'client' ? 'critical' : 'high',
       tier: 0,
-      reason: svc.reason ?? `Declared in .ghostdeploy.json (${(svc.paths ?? []).join(', ') || svc.id})`,
-      affectedFiles: svc.paths ?? [],
+      reason: svc.reason ?? `Declared in .ghostdeploy.json (${svcPaths.join(', ') || svc.id})`,
+      affectedFiles: svcPaths,
     });
   }
 
@@ -342,6 +412,7 @@ function normalizeServiceGraphManifest(raw: Record<string, unknown>): ServiceGra
               : isWorkerLike(id)
                 ? 'worker'
                 : 'service';
+    const consumerPaths = normalizeManifestPaths(entry.affectedFiles, entry.paths);
     if (!seenNodes.has(id)) {
       seenNodes.add(id);
       nodes.push({
@@ -355,7 +426,13 @@ function normalizeServiceGraphManifest(raw: Record<string, unknown>): ServiceGra
           entry.reason ??
           entry.evidence ??
           `Consumes ${formatManifestLabel(entry.dependsOn?.[0] ?? 'service')} per .ghostdeploy.json`,
+        ...(consumerPaths.length > 0 ? { affectedFiles: consumerPaths } : {}),
       });
+    } else if (consumerPaths.length > 0) {
+      const existingNode = nodes.find((node) => node.id === id);
+      if (existingNode) {
+        existingNode.affectedFiles = normalizeManifestPaths(existingNode.affectedFiles, consumerPaths);
+      }
     }
     if (kind === 'client') {
       const existing = clients.find((client) => client.id === id);
@@ -1353,9 +1430,11 @@ export function synthesizeRepoManifest(input: SynthesizeRepoManifestInput): Serv
 async function fetchRawFile(owner: string, repo: string, headSha: string, path: string): Promise<string | null> {
   if (!headSha) return null;
   try {
-    const response = await fetch(`${RAW_BASE}/${owner}/${repo}/${headSha}/${path}`, {
-      headers: { 'User-Agent': GITHUB_HEADERS['User-Agent'] },
-    });
+    const response = await fetchWithTimeout(
+      `${RAW_BASE}/${owner}/${repo}/${headSha}/${path}`,
+      { headers: { 'User-Agent': GITHUB_HEADERS['User-Agent'] } },
+      GITHUB_RAW_TIMEOUT_MS
+    );
     if (response.status !== 200) return null;
     return await response.text();
   } catch {
@@ -1386,7 +1465,31 @@ export async function fetchRepoMetadata(owner: string, repo: string, headSha: st
   };
 }
 
+const TOPOLOGY_CONFIG_FILENAMES = new Set([
+  '.ghostdeploy.json',
+  'codeowners',
+  'package.json',
+  'pnpm-workspace.yaml',
+  'docker-compose.yml',
+  'docker-compose.yaml',
+  'go.mod',
+  'cargo.toml',
+]);
+
+function touchesTopologyConfig(files: RawPullRequestFile[]): boolean {
+  return files.some((file) => {
+    const normalized = file.filename.replace(/^\/+/, '').toLowerCase();
+    const base = normalized.split('/').pop() ?? normalized;
+    return (
+      normalized === '.github/codeowners' ||
+      TOPOLOGY_CONFIG_FILENAMES.has(normalized) ||
+      TOPOLOGY_CONFIG_FILENAMES.has(base)
+    );
+  });
+}
+
 function manifestCoversFiles(manifest: ServiceGraphManifest, files: RawPullRequestFile[]): boolean {
+  if (touchesTopologyConfig(files)) return false;
   const coveredFiles = new Set<string>();
   const coveredModules = new Set<string>();
   for (const node of manifest.nodes ?? []) {
@@ -1464,7 +1567,7 @@ export async function fetchPrSnapshot(
       githubGetJson<GhIssueComment[]>(`/repos/${owner}/${repo}/issues/${number}/comments?per_page=30`),
       headSha
         ? githubGetJson<GhCheckRunsResponse>(
-            `/repos/${owner}/${repo}/commits/${headSha}/check-runs?per_page=30`
+            `/repos/${owner}/${repo}/commits/${headSha}/check-runs?filter=all&per_page=50`
           ).catch(() => null)
         : Promise.resolve(null),
       fetchServiceGraphManifest(owner, repo, headSha),
@@ -1483,22 +1586,41 @@ export async function fetchPrSnapshot(
     }));
 
     // Committed `.ghostdeploy.json` always wins. Otherwise reuse a cached
-    // auto-discovered manifest when it still covers every changed module; if the
-    // PR touches new paths, refresh from lightweight repo metadata (0 API cost).
+    // auto-discovered manifest when it still covers every changed module and
+    // the PR itself does not modify topology/manifest/dependency config files;
+    // otherwise refresh from lightweight repo metadata at the PR's head SHA.
+    const topologyChanged = touchesTopologyConfig(normalizedFiles);
     let serviceGraph = committedGraph;
     if (!serviceGraph && headSha && normalizedFiles.length > 0) {
-      if (cachedManifest?.autoDiscovered && manifestCoversFiles(cachedManifest, normalizedFiles)) {
+      if (!topologyChanged && cachedManifest?.autoDiscovered && manifestCoversFiles(cachedManifest, normalizedFiles)) {
         serviceGraph = cachedManifest;
       } else {
         const rawMetadata = await fetchRepoMetadata(owner, repo, headSha);
         const synthesized = synthesizeRepoManifest({ owner, repo, headSha, files: normalizedFiles, rawMetadata });
-        serviceGraph = synthesized ?? cachedManifest ?? undefined;
+        serviceGraph = synthesized ?? (topologyChanged ? undefined : cachedManifest ?? undefined);
       }
-    } else if (!serviceGraph && cachedManifest) {
+    } else if (!serviceGraph && cachedManifest && !topologyChanged) {
       serviceGraph = cachedManifest;
     }
 
-    const { ciStatus, ciChecks, flakyChecks, skippedChecksCount } = summarizeChecks(checkRuns?.check_runs ?? []);
+    const reviewList = Array.isArray(reviews) ? reviews : [];
+    const commentList = Array.isArray(comments) ? comments : [];
+    const checkRunList = checkRuns?.check_runs ?? [];
+    const totalCheckRuns = checkRuns?.total_count ?? checkRunList.length;
+
+    const truncated =
+      (pr.changed_files ?? 0) > files.length ||
+      files.length >= 50 ||
+      reviewList.length >= 30 ||
+      commentList.length >= 30 ||
+      checkRunList.length >= 50 ||
+      totalCheckRuns > checkRunList.length;
+
+    const missingPatchesCount = normalizedFiles.filter(
+      (file) => (!file.patch || file.patch.trim().length === 0) && file.additions + file.deletions > 0
+    ).length;
+
+    const { ciStatus, ciChecks, flakyChecks, skippedChecksCount } = summarizeChecks(checkRunList);
 
     const summary: PullRequestSummary = {
       url: pr.html_url ?? buildLiveUrl(owner, repo, number),
@@ -1520,6 +1642,8 @@ export async function fetchPrSnapshot(
       ciChecks,
       ...(flakyChecks.length > 0 ? { flakyChecks } : {}),
       ...(skippedChecksCount > 0 ? { skippedChecksCount } : {}),
+      truncated,
+      missingPatchesCount,
       dataSource: 'live-github',
       fetchedAt: new Date().toISOString(),
     };
@@ -1527,10 +1651,10 @@ export async function fetchPrSnapshot(
     return {
       pr: summary,
       files: normalizedFiles,
-      reviews: (Array.isArray(reviews) ? reviews : [])
+      reviews: reviewList
         .map(toReviewExcerpt)
         .filter((item): item is ReviewCommentExcerpt => item !== null),
-      comments: (Array.isArray(comments) ? comments : [])
+      comments: commentList
         .map(toIssueCommentExcerpt)
         .filter((item): item is ReviewCommentExcerpt => item !== null),
       serviceGraph,
@@ -1543,6 +1667,11 @@ export async function fetchPrSnapshot(
     }
 
     const ghError = error instanceof GitHubFetchError ? error : null;
+    if (ghError?.timedOut) {
+      throw new Error(
+        `GitHub timed out while fetching ${owner}/${repo}#${number}. Try again shortly or use a bundled demo preset.`
+      );
+    }
     if (ghError?.rateLimited) {
       throw new Error(
         `GitHub API rate limit reached while fetching ${owner}/${repo}#${number}. Wait a few minutes or use one of the bundled demo presets.`

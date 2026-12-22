@@ -35,6 +35,10 @@ export interface PullRequestSummary {
   flakyChecks?: string[];
   /** Number of check runs whose conclusion was `skipped`. */
   skippedChecksCount?: number;
+  /** True when GitHub pagination caps truncated files, reviews, comments, or checks. */
+  truncated?: boolean;
+  /** Number of changed files whose diff patch was omitted by GitHub. */
+  missingPatchesCount?: number;
   dataSource: 'live-github' | 'fallback-snapshot';
   fetchedAt: string;
 }
@@ -109,6 +113,8 @@ export interface ReleaseCondition {
   satisfied: boolean;
   /** Post-rollout obligation (e.g. feature-flag sunset) that does not block exposure itself. */
   postRollout?: boolean;
+  /** Finding IDs that this condition explicitly mitigates once both confirmed and satisfied. */
+  mitigatesFindingIds?: string[];
   linkedJiraKey?: string;
 }
 

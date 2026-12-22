@@ -125,6 +125,44 @@ function extractContextFields(resolverContext: unknown): {
   return { issueKey, projectKey, siteUrl };
 }
 
+class JiraAuthorizationError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'JiraAuthorizationError';
+    this.status = status;
+  }
+}
+
+/**
+ * Verifies that the current Jira user (`asUser()`) has permission to access
+ * the requested issue or project before reading or writing workspace state.
+ */
+export async function verifyJiraAccess(params: {
+  issueKey?: string;
+  projectKey?: string;
+}): Promise<{ allowed: boolean; status?: number }> {
+  const issueKey = params.issueKey?.trim();
+  const projectKey = params.projectKey?.trim();
+  if (!issueKey && !projectKey) {
+    return { allowed: false };
+  }
+
+  try {
+    const response = issueKey
+      ? await asUser().requestJira(route`/rest/api/3/issue/${issueKey}?fields=key`, {
+          headers: { Accept: 'application/json' },
+        })
+      : await asUser().requestJira(route`/rest/api/3/project/${projectKey!}`, {
+          headers: { Accept: 'application/json' },
+        });
+    return { allowed: response.ok, status: response.status };
+  } catch {
+    return { allowed: false };
+  }
+}
+
 /**
  * Extracts Jira identifiers from the Forge resolver context and enriches them
  * with the issue summary when running in an issue panel.
@@ -139,6 +177,12 @@ export async function getJiraContext(resolverContext: unknown): Promise<JiraCont
         .requestJira(route`/rest/api/3/issue/${issueKey}?fields=summary,description,project`, {
           headers: { Accept: 'application/json' },
         });
+      if (response.status === 401 || response.status === 403) {
+        throw new JiraAuthorizationError(
+          `Access denied: you do not have permission to view Jira issue ${issueKey} (${response.status}).`,
+          response.status
+        );
+      }
       const data = (await safeJson(response)) as
         | { self?: string; fields?: { summary?: string; project?: { key?: string } } }
         | null;
@@ -149,7 +193,8 @@ export async function getJiraContext(resolverContext: unknown): Promise<JiraCont
         siteUrl: siteUrl ?? originOf(data?.self),
         isProjectPage: false,
       };
-    } catch {
+    } catch (error) {
+      if (error instanceof JiraAuthorizationError) throw error;
       return { issueKey, projectKey, siteUrl, isProjectPage: false };
     }
   }
@@ -159,6 +204,12 @@ export async function getJiraContext(resolverContext: unknown): Promise<JiraCont
       const response = await asUser().requestJira(route`/rest/api/3/project/${projectKey}`, {
         headers: { Accept: 'application/json' },
       });
+      if (response.status === 401 || response.status === 403) {
+        throw new JiraAuthorizationError(
+          `Access denied: you do not have permission to view Jira project ${projectKey} (${response.status}).`,
+          response.status
+        );
+      }
       const data = (await safeJson(response)) as { self?: string; key?: string; name?: string } | null;
       return {
         projectKey: data?.key ?? projectKey,
@@ -166,7 +217,8 @@ export async function getJiraContext(resolverContext: unknown): Promise<JiraCont
         siteUrl: siteUrl ?? originOf(data?.self),
         isProjectPage: true,
       };
-    } catch {
+    } catch (error) {
+      if (error instanceof JiraAuthorizationError) throw error;
       return { projectKey, siteUrl, isProjectPage: true };
     }
   }
@@ -231,6 +283,12 @@ async function searchIssuesRaw(
   return [];
 }
 
+function isGhostDeployCreatedTask(incident: JiraIncidentInput): boolean {
+  if (incident.summary.trim().startsWith('[GhostDeploy]')) return true;
+  if (incident.description.includes('Created by GhostDeploy')) return true;
+  return false;
+}
+
 /**
  * Searches recent issues in a Jira project and maps them to incident inputs for
  * historical matching. Never throws: returns [] on empty or failed responses.
@@ -240,7 +298,9 @@ export async function searchProjectIncidents(projectKey: string, siteUrl?: strin
   try {
     const jql = `project = "${projectKey.replace(/"/g, '')}" ORDER BY created DESC`;
     const issues = await searchIssuesRaw(projectKey, jql, siteUrl);
-    return issues.map((issue) => mapIssue(issue, siteUrl));
+    return issues
+      .map((issue) => mapIssue(issue, siteUrl))
+      .filter((incident) => !isGhostDeployCreatedTask(incident));
   } catch {
     return [];
   }
@@ -301,43 +361,43 @@ async function createIssue(params: {
 
   let lastError = '';
   for (const issueTypeName of candidates) {
-    try {
-      const response = await asUser().requestJira(route`/rest/api/3/issue`, {
-        method: 'POST',
-        headers: JIRA_JSON_HEADERS,
-        body: JSON.stringify({
-          fields: {
-            project: { key: params.projectKey },
-            summary: params.summary,
-            description: toAdf(params.description),
-            issuetype: { name: issueTypeName },
-          },
-        }),
-      });
-      if (!response.ok) {
-        lastError = `issue type ${issueTypeName} rejected (${response.status})`;
+    const response = await asUser().requestJira(route`/rest/api/3/issue`, {
+      method: 'POST',
+      headers: JIRA_JSON_HEADERS,
+      body: JSON.stringify({
+        fields: {
+          project: { key: params.projectKey },
+          summary: params.summary,
+          description: toAdf(params.description),
+          issuetype: { name: issueTypeName },
+        },
+      }),
+    });
+    if (!response.ok) {
+      if (response.status === 400) {
+        lastError = `issue type ${issueTypeName} rejected (400)`;
         continue;
       }
-      const data = (await response.json()) as { key?: string; self?: string };
-      if (!data?.key) {
-        lastError = 'Jira returned no issue key';
-        continue;
-      }
-      return {
-        jiraKey: data.key,
-        self: data.self,
-        url: buildBrowseUrl(data.key, data.self),
-      };
-    } catch (error) {
-      lastError = (error as Error).message;
+      throw new Error(
+        `Could not create Jira issue in ${params.projectKey}: Jira returned ${response.status} for issue type ${issueTypeName}`
+      );
     }
+    const data = (await response.json()) as { key?: string; self?: string };
+    if (!data?.key) {
+      throw new Error(`Could not create Jira issue in ${params.projectKey}: Jira returned no issue key`);
+    }
+    return {
+      jiraKey: data.key,
+      self: data.self,
+      url: buildBrowseUrl(data.key, data.self),
+    };
   }
   throw new Error(`Could not create Jira issue in ${params.projectKey}: ${lastError || 'all issue types were rejected'}`);
 }
 
-async function linkIssues(parentIssueKey: string, childIssueKey: string): Promise<void> {
+async function linkIssues(parentIssueKey: string, childIssueKey: string): Promise<boolean> {
   try {
-    await asUser().requestJira(route`/rest/api/3/issueLink`, {
+    const response = await asUser().requestJira(route`/rest/api/3/issueLink`, {
       method: 'POST',
       headers: JIRA_JSON_HEADERS,
       body: JSON.stringify({
@@ -346,8 +406,10 @@ async function linkIssues(parentIssueKey: string, childIssueKey: string): Promis
         outwardIssue: { key: childIssueKey },
       }),
     });
+    return response.ok;
   } catch {
     // Linking is best-effort; the created issue still exists.
+    return false;
   }
 }
 
@@ -360,17 +422,15 @@ export async function createRemediationIssue(params: {
   parentIssueKey?: string;
   title: string;
   description: string;
-}): Promise<{ jiraKey: string; url: string }> {
+}): Promise<{ jiraKey: string; url: string; linked: boolean }> {
   const created = await createIssue({
     projectKey: params.projectKey,
     summary: params.title,
     description: params.description,
     preferredTypes: ['Task', 'Story'],
   });
-  if (params.parentIssueKey) {
-    await linkIssues(params.parentIssueKey, created.jiraKey);
-  }
-  return { jiraKey: created.jiraKey, url: created.url };
+  const linked = params.parentIssueKey ? await linkIssues(params.parentIssueKey, created.jiraKey) : false;
+  return { jiraKey: created.jiraKey, url: created.url, linked };
 }
 
 // ---------------------------------------------------------------------------

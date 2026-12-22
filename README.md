@@ -15,7 +15,7 @@ GhostDeploy is a Forge app for Jira (Cloud) that turns any public GitHub pull re
 GhostDeploy competes in the Codegeist 2026 — Software Teams + Best Agents using Rovo prizes.
 
 > [!NOTE]
-> All paths in this README are relative to the GhostDeploy workspace root (the directory that contains `ghostdeploy/` and `sample-ecommerce-repo/`).
+> All paths in this README are relative to the root of the unified [`K11Arnav/ghostdeploy`](https://github.com/K11Arnav/ghostdeploy) repository (which contains the Forge app in `forge-app/` alongside the NimbusMart demo shop).
 
 ## The Real-World Problem
 
@@ -70,14 +70,14 @@ flowchart TB
 
 External input: any public GitHub PR URL + live GitHub REST API (`pulls`, `files`, `reviews`, `comments`, `check-runs`) + zero-rate-limit raw repo discovery.
 
-Backend anatomy (all names from [`ghostdeploy/manifest.yml`](ghostdeploy/manifest.yml)):
+Backend anatomy (all names from [`forge-app/manifest.yml`](forge-app/manifest.yml)):
 
 - **Resolver** — entry point for every Forge function and action.
 - **Rovo action handlers** — `rovo-analyze-pr`, `rovo-get-gates`, `rovo-create-task`.
 - **Deterministic Analysis Engine** — Contract / Schema / Pricing / Flag / Stale-Approval / Rubber-Stamp / Flaky-CI detectors + Conditional Approval Extractor + 3-Gate Engine + 3-Strategy Rollout Planner.
 - **Forge KVS** — per-issue/project state + repo manifest cache.
 - **Jira Cloud REST API v3** — JQL incident matching + remediation issue creation + issue linking.
-- **App ID** (from `ghostdeploy/manifest.yml`): `ari:cloud:ecosystem::app/f2e11f3a-791b-4800-a185-cf9bc18a14a4`.
+- **App ID** (from `forge-app/manifest.yml`): `ari:cloud:ecosystem::app/f2e11f3a-791b-4800-a185-cf9bc18a14a4`.
 
 Native surfaces (zero extra frontend needed for Rovo):
 
@@ -111,79 +111,79 @@ Native surfaces (zero extra frontend needed for Rovo):
 
 ## Repository Structure
 
-All paths relative to the workspace root.
+All paths are relative to the [`K11Arnav/ghostdeploy`](https://github.com/K11Arnav/ghostdeploy) repository root.
 
 ```
 .
+├── .ghostdeploy.json                    # Service graph manifest (services, owners, consumers, path mappings)
+├── package.json                         # Root test runner (`npm test`) for the NimbusMart demo shop
 ├── docs/                                # Submission checklist, pain-points research, demo & Devpost copy
-├── ghostdeploy/                         # The Atlassian Forge app
-│   ├── manifest.yml                    # Forge manifest: jira:issuePanel, jira:projectPage, rovo:agent, actions
+├── forge-app/                           # The Atlassian Forge app
+│   ├── manifest.yml                     # Forge manifest: jira:issuePanel, jira:projectPage, rovo:agent, actions
 │   ├── package.json
 │   ├── tsconfig.json
 │   ├── static/
-│   │   └── ui/                        # React 18 + Vite UI source (built into static/ui/dist for the Forge resource)
+│   │   └── ui/                          # React 18 + Vite UI source (built into static/ui/dist for the Forge resource)
 │   └── src/
-│       ├── index.ts                   # Resolver actions: getWorkspaceState, analyzePr, toggleCondition, addCondition, selectRolloutPlan, createJiraTask, seedDemoIncidents
+│       ├── index.ts                     # Resolver actions: getWorkspaceState, analyzePr, toggleCondition, addCondition, selectRolloutPlan, createJiraTask, seedDemoIncidents
 │       ├── rovo/
-│       │   └── actions.ts             # rovo-analyze-pr, rovo-get-gates, rovo-create-task
+│       │   └── actions.ts               # rovo-analyze-pr, rovo-get-gates, rovo-create-task
 │       ├── analyzer/
-│       │   ├── engine.ts              # detectors, conditions, blast radius, rollout plans, gate recomputation
-│       │   ├── github.ts             # live GitHub PR fetch + raw repo discovery
-│       │   ├── presets.ts            # one-click demo presets
+│       │   ├── engine.ts                # detectors, conditions, blast radius, rollout plans, gate recomputation
+│       │   ├── github.ts                # live GitHub PR fetch + raw repo discovery
+│       │   ├── presets.ts               # one-click demo presets
 │       │   └── __tests__/
 │       ├── jira/
-│       │   └── client.ts             # Jira Cloud REST API v3: incident search, task creation, seeded demo incidents
+│       │   └── client.ts                # Jira Cloud REST API v3: incident search, task creation, seeded demo incidents
 │       ├── storage/
-│       │   └── store.ts              # Forge KVS persistence (per-issue/project state, repo manifest cache)
+│       │   └── store.ts                 # Forge KVS persistence (per-issue/project state, repo manifest cache)
 │       └── shared/
-└── sample-ecommerce-repo/               # The live multi-service e-commerce demo (NimbusMart)
-    ├── .ghostdeploy.json               # Service graph manifest (services, owners, consumers, path mappings)
-    ├── forge-app/                      # In-repo copy of the Forge app source (manifest, src, static UI)
-    ├── migrations/
-    │   └── 001_initial_schema.sql
-    ├── services/
-    │   ├── pricing/
-    │   │   ├── calculatePrice.ts
-    │   │   └── calculatePrice.test.ts
-    │   ├── checkout/
-    │   │   └── quoteController.ts
-    │   └── subscriptions/
-    │       └── renewalJob.ts
-    ├── clients/
-    │   └── mobile-contract.json       # Android v4.2 / iOS v5.1 quote contracts
-    └── docs/
+├── migrations/
+│   └── 001_initial_schema.sql
+├── services/
+│   ├── pricing/
+│   │   ├── calculatePrice.ts
+│   │   └── calculatePrice.test.ts
+│   ├── checkout/
+│   │   └── quoteController.ts
+│   └── subscriptions/
+│       └── renewalJob.ts
+└── clients/
+    └── mobile-contract.json             # Android v4.2 / iOS v5.1 quote contracts
 ```
 
-Demo PRs (branches in `sample-ecommerce-repo`):
+Demo PRs (already open on [`K11Arnav/ghostdeploy`](https://github.com/K11Arnav/ghostdeploy)):
 
-- **PR #1 — `feat/pricing-refactor-v2` (breaking):** quote `price` removed in favor of `finalPrice` (Android v4.2 / iOS v5.1 still require `price`), discount-before-tax rounding bug (INC-291), `enableDynamicCoupons` defaulting to `true` (unsafe), and the destructive `migrations/002_replace_customer_status.sql`.
-- **PR #2 — `fix/pricing-refactor-safe` (safe fix):** quote keeps `price` (deprecated alias) and adds `finalPrice`, correct tax-before-discount rounding with INC-291 regression tests, `enableDynamicCoupons` defaulting to `false`, and the additive `migrations/002_add_account_status.sql`.
+- **[PR #1](https://github.com/K11Arnav/ghostdeploy/pull/1) — `feat/pricing-refactor-v2` (breaking):** quote `price` removed in favor of `finalPrice` (Android v4.2 / iOS v5.1 still require `price`), discount-before-tax rounding bug (INC-291), `enableDynamicCoupons` defaulting to `true` (unsafe), and the destructive `migrations/002_replace_customer_status.sql`.
+- **[PR #2](https://github.com/K11Arnav/ghostdeploy/pull/2) — `fix/pricing-refactor-safe` (safe fix):** quote keeps `price` (deprecated alias) and adds `finalPrice`, correct tax-before-discount rounding with INC-291 regression tests, `enableDynamicCoupons` defaulting to `false`, and the additive `migrations/002_add_account_status.sql`.
 
 ## Run & Deploy Locally (Developers)
 
-Prerequisites: Node 22 (the demo repo requires >= 22.6 for TypeScript type stripping), the Forge CLI (`npm install -g @forge/cli`), and an Atlassian account with Jira.
+Prerequisites: Node 22 (the demo shop tests require >= 22.6 for TypeScript type stripping), the Forge CLI (`npm install -g @forge/cli`), and an Atlassian account with Jira.
 
 ### 1. Build the Forge app
 
 ```bash
-cd ghostdeploy
+cd forge-app
 npm install
+(cd static/ui && npm install)
 npm run typecheck
 npm test
 npm run build:ui
 ```
 
-### 2. Run the demo repo tests
+### 2. Run the demo shop tests
+
+From the repository root:
 
 ```bash
-cd sample-ecommerce-repo
 npm test
 ```
 
 ### 3. Deploy the Forge app (Forge CLI)
 
 ```bash
-cd ghostdeploy
+cd forge-app
 forge login
 forge register
 forge deploy -e production
@@ -215,8 +215,7 @@ Bundled fallback PR snapshots are used only when GitHub is unreachable.
 
 ## Learn More
 
-- [`ghostdeploy/manifest.yml`](ghostdeploy/manifest.yml) — Forge manifest, modules, actions.
+- [`forge-app/manifest.yml`](forge-app/manifest.yml) — Forge manifest, modules, actions.
 - [`docs/DEMO_AND_DEVPOST.md`](docs/DEMO_AND_DEVPOST.md) — demo video script and Devpost copy.
 - [`docs/PAIN_POINTS_RESEARCH.md`](docs/PAIN_POINTS_RESEARCH.md) — pain-point research with real-world evidence.
 - [`docs/SUBMISSION_CHECKLIST.md`](docs/SUBMISSION_CHECKLIST.md) — Codegeist 2026 submission checklist.
-- [`ghostdeploy-playbook.md`](ghostdeploy-playbook.md) — the reviewer playbook and the three sample rollout plans.

@@ -5,6 +5,7 @@ import type { AnalysisReport, Finding, ReleaseCondition } from '../../shared/typ
 import { analyzePullRequest, isConditionalText, recomputeGates, type JiraIncidentInput } from '../engine';
 import { parsePullRequestInput, synthesizeRepoManifest } from '../github';
 import { getFallbackPrSnapshot } from '../presets';
+import { applyStoredUserState, buildStoredState } from '../../storage/store';
 
 const NOW = '2026-12-20T10:00:00.000Z';
 
@@ -764,4 +765,320 @@ test('zombie feature flag cleanup condition is generated for flag PRs and does n
   assert.ok(grafanaCleanup, 'expected zombie-flag cleanup condition for Grafana flag');
   assert.equal(grafanaCleanup.blocksStage, 'EXPOSE');
   assert.equal(grafanaCleanup.postRollout, true);
+});
+
+// ---------------------------------------------------------------------------
+// Regression tests for P0 & P1 audit findings
+// ---------------------------------------------------------------------------
+
+test('P0 regression: CHANGES_REQUESTED, pending/unknown CI, and truncated evidence fail closed on MERGE', () => {
+  // 1. CHANGES_REQUESTED blocks MERGE even when CI is passing.
+  const crSnapshot = snapshotFor('K11Arnav', 'ghostdeploy-demo-shop', 2);
+  crSnapshot.reviews = [
+    {
+      author: 'staff-reviewer',
+      state: 'CHANGES_REQUESTED',
+      body: 'Please add rollback guard before merging.',
+      url: 'https://github.com/K11Arnav/ghostdeploy/pull/2#pullrequestreview-999',
+      createdAt: '2026-12-20T09:50:00Z',
+      flaggedAsConditional: false,
+      commitId: crSnapshot.pr.headSha,
+    },
+  ];
+  const crReport = analyzePullRequest({ snapshot: crSnapshot, now: NOW, reportId: 'reg-cr' });
+  assert.equal(crReport.gates.merge.status, 'BLOCKED');
+  assert.ok(crReport.findings.some((finding) => finding.id === 'finding-changes-requested'));
+
+  // 2. Pending CI must not return MERGE ALLOWED.
+  const pendingSnapshot = snapshotFor('K11Arnav', 'ghostdeploy-demo-shop', 2);
+  pendingSnapshot.pr.ciStatus = 'pending';
+  const pendingReport = analyzePullRequest({ snapshot: pendingSnapshot, now: NOW, reportId: 'reg-pending' });
+  assert.notEqual(pendingReport.gates.merge.status, 'ALLOWED');
+
+  // 3. Unknown CI must not return MERGE ALLOWED.
+  const unknownSnapshot = snapshotFor('K11Arnav', 'ghostdeploy-demo-shop', 2);
+  unknownSnapshot.pr.ciStatus = 'unknown';
+  const unknownReport = analyzePullRequest({ snapshot: unknownSnapshot, now: NOW, reportId: 'reg-unknown' });
+  assert.notEqual(unknownReport.gates.merge.status, 'ALLOWED');
+
+  // 4. Truncated evidence / missing patches must not return MERGE ALLOWED.
+  const truncSnapshot = snapshotFor('K11Arnav', 'ghostdeploy-demo-shop', 2);
+  truncSnapshot.pr.truncated = true;
+  truncSnapshot.pr.missingPatchesCount = 3;
+  const truncReport = analyzePullRequest({ snapshot: truncSnapshot, now: NOW, reportId: 'reg-trunc' });
+  assert.notEqual(truncReport.gates.merge.status, 'ALLOWED');
+});
+
+test('P0 regression: unrelated or unconfirmed condition cannot clear critical DEPLOY or flaky CI blockers', () => {
+  // Critical DEPLOY finding cannot be cleared by an unrelated unconfirmed satisfied condition.
+  const breaking = analyzeBreaking();
+  const deployCritical =
+    breaking.findings.find((finding) => finding.blocksStage === 'DEPLOY' && finding.severity === 'critical') ??
+    (() => {
+      const injected: Finding = {
+        id: 'finding-critical-deploy-test',
+        category: 'schema-migration',
+        severity: 'critical',
+        title: 'Critical destructive migration on production table',
+        description: 'Drops live column.',
+        whyItMatters: 'Breaks running instances during rolling deploy.',
+        evidence: 'DROP COLUMN legacy_price',
+        blocksStage: 'DEPLOY',
+        owner: 'db-team',
+        recommendation: 'Use expand-migrate-contract.',
+        confidence: 'high',
+      };
+      breaking.findings.push(injected);
+      return injected;
+    })();
+  assert.ok(deployCritical, 'expected critical DEPLOY finding');
+  breaking.conditions.push({
+    id: 'cond-unrelated-unconfirmed',
+    title: 'Completely unrelated manual check',
+    detail: 'Not linked to schema migration.',
+    owner: 'tester',
+    blocksStage: 'DEPLOY',
+    scopeLimit: 'Unrelated',
+    origin: 'manual',
+    confirmed: false,
+    satisfied: true,
+  });
+  recomputeGates(breaking);
+  assert.equal(breaking.gates.deploy.status, 'BLOCKED');
+
+  // Flaky CI finding on safe PR cannot be cleared by an unrelated satisfied condition.
+  const flakySnap = snapshotFor('K11Arnav', 'ghostdeploy-demo-shop', 2);
+  flakySnap.pr.flakyChecks = ['unit-tests'];
+  const flakyReport = analyzePullRequest({ snapshot: flakySnap, now: NOW, reportId: 'reg-flaky-mitigation' });
+  flakyReport.conditions.push({
+    id: 'cond-unrelated-confirmed',
+    title: 'Unrelated deploy note',
+    detail: 'Unrelated',
+    owner: 'tester',
+    blocksStage: 'DEPLOY',
+    scopeLimit: 'Unrelated',
+    origin: 'manual',
+    confirmed: true,
+    satisfied: true,
+  });
+  recomputeGates(flakyReport);
+  assert.notEqual(flakyReport.gates.deploy.status, 'ALLOWED');
+  assert.ok(flakyReport.gates.deploy.blockers.some((blocker) => /Flaky CI retry/i.test(blocker)));
+});
+
+test('P0 regression: satisfied inferred conditions do not survive a new commit headSha', () => {
+  const initial = analyzeGrafana();
+  for (const condition of initial.conditions) {
+    condition.confirmed = true;
+    condition.satisfied = true;
+  }
+  const stored = buildStoredState(initial, 'issue:SCRUM-1', 0);
+
+  // Same headSha: persisted sign-offs are preserved.
+  const sameCommit = applyStoredUserState(analyzeGrafana(), stored);
+  assert.equal(
+    sameCommit.conditions.every((condition) => condition.confirmed && condition.satisfied),
+    true
+  );
+
+  // New headSha pushed to the same PR URL: inferred conditions reset!
+  const newCommitSnap = snapshotFor('grafana', 'grafana', 134447);
+  newCommitSnap.pr.headSha = 'newcommitsha9999999999999999999999999999';
+  const freshAfterPush = analyzePullRequest({
+    snapshot: newCommitSnap,
+    now: NOW,
+    reportId: 'reg-new-sha',
+  });
+  const afterPush = applyStoredUserState(freshAfterPush, stored);
+  const inferredConditions = afterPush.conditions.filter((condition) => condition.origin !== 'manual');
+  assert.ok(inferredConditions.length > 0);
+  assert.equal(
+    inferredConditions.some((condition) => condition.satisfied),
+    false,
+    'inferred conditions must reset when a new commit headSha is pushed'
+  );
+});
+
+test('P1 regression: README-only change against repo-manifest does not mark all services impacted', () => {
+  const snapshot = snapshotFor('K11Arnav', 'ghostdeploy-demo-shop', 1);
+  snapshot.serviceGraph = {
+    updatedAt: NOW,
+    nodes: [
+      {
+        id: 'pricing-engine',
+        label: 'pricing-engine',
+        kind: 'service',
+        owner: '@team/pricing',
+        risk: 'high',
+        tier: 0,
+        reason: 'Pricing calculator',
+        affectedFiles: ['services/pricing/calculatePrice.ts'],
+      },
+      {
+        id: 'checkout-api',
+        label: 'checkout-api',
+        kind: 'service',
+        owner: '@team/checkout',
+        risk: 'high',
+        tier: 1,
+        reason: 'Quote endpoint',
+        affectedFiles: ['services/checkout/quoteController.ts'],
+      },
+      {
+        id: 'account-db',
+        label: 'account-db',
+        kind: 'database',
+        owner: '@team/data',
+        risk: 'critical',
+        tier: 0,
+        reason: 'Postgres schema',
+        affectedFiles: ['migrations/'],
+      },
+    ],
+    edges: [
+      {
+        from: 'pricing-engine',
+        to: 'checkout-api',
+        label: 'calls',
+        confidence: 'confirmed',
+        source: '.ghostdeploy.json',
+      },
+      {
+        from: 'account-db',
+        to: 'checkout-api',
+        label: 'reads',
+        confidence: 'confirmed',
+        source: '.ghostdeploy.json',
+      },
+    ],
+    clients: [
+      {
+        id: 'android-app',
+        label: 'Android App v4.2',
+        owner: '@team/mobile',
+        version: '4.2',
+        dependsOn: ['checkout-api'],
+      },
+    ],
+  };
+  snapshot.files = [
+    {
+      filename: 'README.md',
+      status: 'modified',
+      additions: 4,
+      deletions: 1,
+      patch: '@@ -1,2 +1,5 @@\n-# Old\n+# New\n+Docs update only',
+    },
+  ];
+  const report = analyzePullRequest({ snapshot, now: NOW, reportId: 'reg-readme-only' });
+  assert.equal(report.blastRadius.graphSource, 'repo-manifest');
+  assert.equal(report.blastRadius.impactedServicesCount, 0);
+  assert.equal(report.blastRadius.nodes.length, 1);
+  assert.equal(report.blastRadius.nodes[0].kind, 'changed');
+});
+
+test('P1 regression: re-approving on current headSha clears older stale approval by same author', () => {
+  const snapshot = snapshotFor('K11Arnav', 'ghostdeploy-demo-shop', 2);
+  snapshot.reviews = [
+    {
+      author: 'lead-dev',
+      state: 'APPROVED',
+      body: 'Looks good on initial commit, verified quote compatibility and migration safety.',
+      url: 'https://github.com/K11Arnav/ghostdeploy/pull/2#pullrequestreview-1',
+      createdAt: '2026-12-20T08:00:00Z',
+      flaggedAsConditional: false,
+      commitId: 'oldsha0000000000000000000000000000000000',
+    },
+    {
+      author: 'lead-dev',
+      state: 'APPROVED',
+      body: 'Re-reviewed after latest commit and verified all tests and migration invariants.',
+      url: 'https://github.com/K11Arnav/ghostdeploy/pull/2#pullrequestreview-2',
+      createdAt: '2026-12-20T09:30:00Z',
+      flaggedAsConditional: false,
+      commitId: snapshot.pr.headSha,
+    },
+  ];
+  const report = analyzePullRequest({ snapshot, now: NOW, reportId: 'reg-reapprove' });
+  assert.equal(report.findings.some((finding) => finding.id === 'finding-stale-approval'), false);
+  assert.equal(report.gates.merge.status, 'ALLOWED');
+});
+
+test('P1 regression: removing DROP TABLE SQL line is not flagged as a destructive migration', () => {
+  const snapshot = snapshotFor('K11Arnav', 'ghostdeploy-demo-shop', 2);
+  snapshot.files = [
+    {
+      filename: 'migrations/003_cleanup_unused.sql',
+      status: 'modified',
+      additions: 1,
+      deletions: 1,
+      patch: '@@ -1,2 +1,2 @@\n-DROP TABLE profiles;\n+-- Removed destructive drop statement',
+    },
+  ];
+  const report = analyzePullRequest({ snapshot, now: NOW, reportId: 'reg-removed-sql' });
+  assert.equal(
+    report.findings.some((finding) => finding.category === 'schema-migration'),
+    false,
+    'removed DROP TABLE line must not trigger destructive schema finding'
+  );
+});
+
+test('P1 regression: unknown repo does not leak demo mobile consumers and GhostDeploy tasks do not match as incidents', () => {
+  const snapshot = snapshotFor('K11Arnav', 'ghostdeploy-demo-shop', 2);
+  snapshot.pr.owner = 'acme';
+  snapshot.pr.repo = 'internal-analytics';
+  snapshot.pr.url = 'https://github.com/acme/internal-analytics/pull/77';
+  snapshot.pr.title = 'feat(api): rename metricKey to seriesKey';
+  snapshot.serviceGraph = undefined;
+  snapshot.files = [
+    {
+      filename: 'api/metricsController.ts',
+      status: 'modified',
+      additions: 3,
+      deletions: 2,
+      patch: '@@ -1,4 +1,5 @@\n export function getMetrics() {\n-  return { metricKey: "cpu" };\n+  return { seriesKey: "cpu" };\n }',
+    },
+  ];
+
+  const selfTask: JiraIncidentInput = {
+    key: 'GD-555',
+    summary: '[GhostDeploy] Verify metricKey compatibility',
+    status: 'To Do',
+    priority: 'High',
+    description: 'Created by GhostDeploy from PR analysis. metricKey seriesKey api metrics.',
+    url: 'https://example.atlassian.net/browse/GD-555',
+    issueType: 'Task',
+  };
+
+  const report = analyzePullRequest({
+    snapshot,
+    now: NOW,
+    reportId: 'reg-no-leak',
+    jiraIssues: [selfTask],
+  });
+  const nodeLabels = report.blastRadius.nodes.map((node) => node.label).join(' ');
+  assert.doesNotMatch(nodeLabels, /Android v4\.2|iOS v5\.1/);
+  assert.equal(
+    report.incidents.some((incident) => incident.jiraKey === 'GD-555'),
+    false,
+    'GhostDeploy-created task must not match as a historical incident'
+  );
+});
+
+test('P1 regression: huge PR comments are bounded well below Forge KVS 240 KiB cap', () => {
+  const snapshot = snapshotFor('K11Arnav', 'ghostdeploy-demo-shop', 2);
+  const giantBody = 'A'.repeat(22000);
+  snapshot.comments = Array.from({ length: 30 }, (_, index) => ({
+    author: `user-${index}`,
+    state: 'COMMENTED',
+    body: giantBody,
+    url: `https://github.com/K11Arnav/ghostdeploy/pull/2#issuecomment-${index}`,
+    createdAt: `2026-12-20T09:${String(index).padStart(2, '0')}:00Z`,
+    flaggedAsConditional: false,
+  }));
+  const report = analyzePullRequest({ snapshot, now: NOW, reportId: 'reg-bounded-size' });
+  assert.ok(report.reviewComments.length <= 25);
+  assert.ok(report.reviewComments.every((comment) => comment.body.length <= 1205));
+  const bytes = Buffer.byteLength(JSON.stringify(report), 'utf8');
+  assert.ok(bytes < 120_000, `expected bounded report under 120 KB, got ${bytes} bytes`);
 });

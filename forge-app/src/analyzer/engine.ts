@@ -267,11 +267,13 @@ function detectSchemaChanges(files: RawPullRequestFile[]): SchemaReport | null {
   let file = '';
   for (const changed of files) {
     if (classifyFile(changed.filename, changed.patch) !== 'database') continue;
-    const { added, removed } = splitPatchLines(changed.patch);
-    // Unit tests sometimes assert SQL strings; only inspect non-test files (already filtered by category).
-    for (const line of [...added, ...removed]) {
-      if (/--/.test(line) && !/\b(alter|drop|rename|create|add)\b/i.test(line)) continue;
-      const matches = line.match(/\b(DROP\s+COLUMN|DROP\s+TABLE|RENAME\s+COLUMN|ALTER\s+TABLE|ADD\s+COLUMN|CREATE\s+TABLE|CREATE\s+INDEX|TRUNCATE\s+TABLE)\b/gi);
+    const { added } = splitPatchLines(changed.patch);
+    // Only inspect added lines so removing a destructive SQL statement never triggers a false positive.
+    for (const line of added) {
+      if (/^\s*--/.test(line)) continue;
+      const matches = line.match(
+        /\b(DROP\s+COLUMN|DROP\s+TABLE|RENAME\s+COLUMN|ALTER\s+TABLE|ALTER\s+COLUMN|ADD\s+COLUMN|CREATE\s+TABLE|CREATE\s+INDEX|TRUNCATE\s+TABLE)\b/gi
+      );
       if (matches) {
         statements.push(truncate(line, 160));
         if (!file) file = changed.filename;
@@ -384,17 +386,24 @@ function detectFeatureFlag(
 
   let defaultOff = false;
   if (flagKey) {
+    const flagIdentRe = buildFlagIdentifierRegex(flagKey);
+    const defaultFalseRe =
+      /Expression\s*:\s*["']false["']|(?:default\w*|expression|enabled|value)\s*[:=]\s*false\b|useFlag\([^)]*,\s*false\b|:\s*false\b|=\s*false\b/i;
     for (const file of nonTest) {
       const { added } = splitPatchLines(file.patch);
-      for (const line of added) {
-        if (
-          /Expression\s*:\s*["']false["']/i.test(line) ||
-          /(default\w*|expression|enabled|pricingV2)\s*[:=]\s*false\b/i.test(line) ||
-          /useFlag\([^)]*,\s*false\b/i.test(line)
-        ) {
-          defaultOff = true;
+      for (let i = 0; i < added.length; i += 1) {
+        if (!flagIdentRe.test(added[i])) continue;
+        const windowStart = Math.max(0, i - 2);
+        const windowEnd = Math.min(added.length - 1, i + 2);
+        for (let j = windowStart; j <= windowEnd; j += 1) {
+          if (defaultFalseRe.test(added[j])) {
+            defaultOff = true;
+            break;
+          }
         }
+        if (defaultOff) break;
       }
+      if (defaultOff) break;
     }
   }
 
@@ -427,6 +436,24 @@ function detectFeatureFlag(
 function splitAddRemovedOnlyAdded(patch: string, filter: RegExp): string[] {
   const { added } = splitPatchLines(patch);
   return added.filter((line) => filter.test(line));
+}
+
+function buildFlagIdentifierRegex(flagKey: string): RegExp {
+  const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const parts = flagKey.split(/[._-]+/).filter(Boolean);
+  const variants = new Set<string>([escapeRe(flagKey)]);
+  if (parts.length >= 2) {
+    const fullCamel = parts
+      .map((part, idx) => (idx === 0 ? part.toLowerCase() : part[0].toUpperCase() + part.slice(1)))
+      .join('');
+    variants.add(escapeRe(fullCamel));
+    const tail2 = parts.slice(-2);
+    const tail2Camel = tail2[0].toLowerCase() + tail2[1][0].toUpperCase() + tail2[1].slice(1);
+    if (tail2Camel.length >= 4) variants.add(escapeRe(tail2Camel));
+    const last = parts[parts.length - 1];
+    if (last.length >= 6) variants.add(escapeRe(last));
+  }
+  return new RegExp(`(?:${[...variants].join('|')})`, 'i');
 }
 
 // ---------------------------------------------------------------------------
@@ -576,6 +603,22 @@ function requiredRegressionCheck(summary: string): string {
   return `Add a regression test reproducing "${truncate(summary, 80)}" before expanding the rollout.`;
 }
 
+const INCIDENT_SIGNAL_RE =
+  /\[?INC-\d+\]?|\b(outage|crash|regression|storm|mismatch|incident|postmortem|sev[0-3]|500|rollback|hotfix|broken)\b/i;
+
+function isGhostDeployTask(issue: JiraIncidentInput): boolean {
+  if (/^\s*\[GhostDeploy\]/i.test(issue.summary ?? '')) return true;
+  if (/Created by GhostDeploy/i.test(issue.description ?? '')) return true;
+  return false;
+}
+
+function hasIncidentSignal(issue: JiraIncidentInput): boolean {
+  const issueType = (issue.issueType ?? '').toLowerCase();
+  if (issueType === 'bug' || issueType === 'incident' || issueType.includes('incident')) return true;
+  if ((issue.labels ?? []).some((label) => /incident|bug|outage|postmortem/i.test(label))) return true;
+  return INCIDENT_SIGNAL_RE.test(`${issue.summary ?? ''} ${issue.description ?? ''}`);
+}
+
 function buildIncidents(
   prCorpus: string,
   jiraIssues: JiraIncidentInput[],
@@ -586,11 +629,13 @@ function buildIncidents(
 
   const scored: HistoricalIncident[] = [];
   for (const issue of jiraIssues) {
-    if (/^\s*\[?INC-\d+\]?/.test(issue.summary) === false && !issue.summary && !issue.description) continue;
+    if (!issue.summary && !issue.description) continue;
+    if (isGhostDeployTask(issue)) continue;
     const issueText = [issue.summary, issue.description, (issue.labels ?? []).join(' ')].join(' ');
     const issueTokens = new Set(tokenize(issueText));
     const sharedCurated = curatedTermsIn(issueText).filter((term) => prCurated.has(term));
     const sharedTokens = [...issueTokens].filter((token) => prTokens.has(token));
+    if (!hasIncidentSignal(issue) && sharedCurated.length < 3) continue;
     const rawScore = sharedCurated.length * 14 + sharedTokens.length * 5;
     if (sharedCurated.length === 0 && sharedTokens.length < 3) continue;
     if (rawScore < 25) continue;
@@ -668,6 +713,33 @@ function isRubberStampBody(body: string): boolean {
   return trimmed.length === 0 || trimmed.length < 20 || RUBBER_STAMP_RE.test(trimmed);
 }
 
+const DECISIVE_REVIEW_STATES = new Set(['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED']);
+
+/**
+ * Computes each reviewer's latest decisive review state (grouped case-insensitively by author,
+ * ordered by timestamp with original array order as tie-breaker).
+ */
+function latestReviewerStates(reviews: ReviewCommentExcerpt[]): ReviewCommentExcerpt[] {
+  const ordered = reviews
+    .map((review, index) => ({ review, index }))
+    .sort((a, b) => (a.review.createdAt || '').localeCompare(b.review.createdAt || '') || a.index - b.index);
+  const byAuthor = new Map<string, ReviewCommentExcerpt>();
+  for (const { review } of ordered) {
+    const state = review.state.toUpperCase();
+    if (!DECISIVE_REVIEW_STATES.has(state)) continue;
+    const authorKey = review.author.trim().toLowerCase();
+    if (!authorKey) continue;
+    byAuthor.set(authorKey, review);
+  }
+  return [...byAuthor.values()];
+}
+
+function detectChangesRequested(ctx: AnalysisContext): ReviewCommentExcerpt[] {
+  return latestReviewerStates(ctx.snapshot.reviews).filter(
+    (review) => review.state.toUpperCase() === 'CHANGES_REQUESTED'
+  );
+}
+
 interface StaleApproval {
   author: string;
   body: string;
@@ -679,11 +751,11 @@ function detectStaleApprovals(ctx: AnalysisContext): StaleApproval[] {
   const head = (ctx.pr.headSha ?? '').toLowerCase();
   if (!head) return [];
   const stale: StaleApproval[] = [];
-  for (const comment of ctx.commentsAll) {
-    if (comment.state.toUpperCase() !== 'APPROVED') continue;
-    const commitId = comment.commitId;
+  for (const review of latestReviewerStates(ctx.snapshot.reviews)) {
+    if (review.state.toUpperCase() !== 'APPROVED') continue;
+    const commitId = review.commitId;
     if (!commitId || commitId.toLowerCase() === head) continue;
-    stale.push({ author: comment.author, body: comment.body, url: comment.url, commitId });
+    stale.push({ author: review.author, body: review.body, url: review.url, commitId });
   }
   return stale;
 }
@@ -754,8 +826,10 @@ function buildFindings(ctx: AnalysisContext): Finding[] {
       title: `Breaking API contract: ${renameText}`,
       description:
         `The diff removes ${breaking.removedFields.map((f) => `\`${f}\``).join(', ')} from the response contract and introduces ` +
-        `${breaking.addedFields.map((f) => `\`${f}\``).join(', ')} without a compatibility window. ` +
-        `Affected consumers: ${affectedClients.join(', ')}.`,
+        `${breaking.addedFields.map((f) => `\`${f}\``).join(', ')} without a compatibility window.` +
+        (affectedClients.length > 0
+          ? ` Affected consumers: ${affectedClients.join(', ')}.`
+          : ' Downstream API consumers pinned to the removed field(s) may fail at runtime.'),
       whyItMatters:
         'Clients pinned to the old contract (field missing / undefined) fail at runtime the moment this artifact is deployed, even if the behaviour is behind a flag.',
       evidence: truncate(
@@ -945,6 +1019,32 @@ function buildFindings(ctx: AnalysisContext): Finding[] {
     });
   }
 
+  // Changes requested: any reviewer's latest decisive review state is CHANGES_REQUESTED.
+  const changesRequested = detectChangesRequested(ctx);
+  if (changesRequested.length > 0) {
+    const authors = changesRequested.map((review) => `@${review.author}`);
+    const primary = changesRequested[0];
+    findings.push({
+      id: 'finding-changes-requested',
+      category: 'failure-mode',
+      severity: 'high',
+      title: `Changes requested by ${authors.join(', ')}`,
+      description:
+        `${authors.join(', ')} submitted a CHANGES_REQUESTED review and has not subsequently approved or dismissed it. ` +
+        'Merge is blocked until the requested changes are addressed and re-approved.',
+      whyItMatters:
+        'Merging while a reviewer has an unresolved CHANGES_REQUESTED review bypasses required review sign-off.',
+      evidence: truncate(
+        `Reviewer(s): ${authors.join(', ')}${primary.body ? ` · "${truncate(primary.body, 120)}"` : ''}${primary.url ? ` · ${primary.url}` : ''}`,
+        240
+      ),
+      blocksStage: 'MERGE',
+      owner,
+      recommendation: `Address the requested changes from ${authors.join(', ')} and obtain an updated approval before merging.`,
+      confidence: 'high',
+    });
+  }
+
   // Stale approval: an APPROVED review was submitted against an older commit SHA.
   const staleApprovals = detectStaleApprovals(ctx);
   if (staleApprovals.length > 0) {
@@ -1021,6 +1121,12 @@ function buildConditions(
     conditions.push(condition);
   };
 
+  const findingIds = new Set(findings.map((finding) => finding.id));
+  const existingFindingIds = (...ids: string[]): string[] | undefined => {
+    const matched = ids.filter((id) => findingIds.has(id));
+    return matched.length > 0 ? matched : undefined;
+  };
+
   // 1. Conditional approvals extracted from reviews and issue comments.
   for (const comment of ctx.commentsAll) {
     if (!comment.flaggedAsConditional) continue;
@@ -1034,7 +1140,15 @@ function buildConditions(
       continue;
     }
     const condition = deriveReviewCondition(comment, owner);
-    push(linkedJiraKey ? { ...condition, linkedJiraKey } : condition);
+    const mitigatesFindingIds =
+      condition.blocksStage === 'DEPLOY'
+        ? existingFindingIds('finding-failure-mode-toast')
+        : undefined;
+    push({
+      ...condition,
+      ...(mitigatesFindingIds ? { mitigatesFindingIds } : {}),
+      ...(linkedJiraKey ? { linkedJiraKey } : {}),
+    });
   }
 
   // 1b. Stale approvals: the approval was for an older commit than the current head.
@@ -1058,6 +1172,7 @@ function buildConditions(
       origin: 'inferred-from-review',
       confirmed: false,
       satisfied: false,
+      mitigatesFindingIds: existingFindingIds('finding-stale-approval'),
       linkedJiraKey,
     });
   }
@@ -1075,6 +1190,7 @@ function buildConditions(
       origin: 'inferred-from-diff',
       confirmed: false,
       satisfied: false,
+      mitigatesFindingIds: existingFindingIds('finding-feature-flag-default-on', 'finding-feature-flag-off-unverified'),
       linkedJiraKey,
     });
   }
@@ -1127,6 +1243,7 @@ function buildConditions(
       origin: 'inferred-from-diff',
       confirmed: false,
       satisfied: false,
+      mitigatesFindingIds: existingFindingIds('finding-api-contract-breaking', 'finding-feature-flag-missing'),
       linkedJiraKey,
     });
     push({
@@ -1140,6 +1257,7 @@ function buildConditions(
       origin: 'inferred-from-diff',
       confirmed: false,
       satisfied: false,
+      mitigatesFindingIds: existingFindingIds('finding-api-contract-breaking'),
       linkedJiraKey,
     });
   }
@@ -1161,6 +1279,7 @@ function buildConditions(
       origin: 'inferred-from-diff',
       confirmed: false,
       satisfied: false,
+      mitigatesFindingIds: existingFindingIds('finding-schema-migration', 'finding-feature-flag-missing'),
       linkedJiraKey,
     });
   }
@@ -1176,6 +1295,7 @@ function buildConditions(
       origin: 'inferred-from-diff',
       confirmed: false,
       satisfied: false,
+      mitigatesFindingIds: existingFindingIds('finding-pricing-test-gap'),
       linkedJiraKey,
     });
   }
@@ -1197,6 +1317,7 @@ function buildConditions(
         origin: 'inferred-from-diff',
         confirmed: false,
         satisfied: false,
+        mitigatesFindingIds: [mergeFinding.id],
         linkedJiraKey,
       });
     }
@@ -1316,19 +1437,180 @@ function buildPortableManifestJson(params: {
   );
 }
 
+function manifestPatternMatchesFile(pattern: string, filename: string): boolean {
+  const cleanFile = filename.replace(/^\/+/, '').replace(/\\/g, '/').toLowerCase();
+  const cleanPattern = pattern.replace(/^\/+/, '').replace(/\\/g, '/').trim().toLowerCase();
+  if (!cleanPattern) return false;
+  if (cleanFile === cleanPattern) return true;
+  if (/[*?]/.test(cleanPattern)) {
+    const escaped = cleanPattern
+      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+      .replace(/\*\*\//g, '(?:.*/)?')
+      .replace(/\*\*/g, '.*')
+      .replace(/\*/g, '[^/]*')
+      .replace(/\?/g, '[^/]');
+    return new RegExp(`^${escaped}$`).test(cleanFile);
+  }
+  const prefix = cleanPattern.endsWith('/') ? cleanPattern : `${cleanPattern}/`;
+  return cleanFile.startsWith(prefix);
+}
+
+function matchManifestNodeFiles(node: BlastNode, filenames: string[]): string[] {
+  const matched: string[] = [];
+  const patterns = node.affectedFiles ?? [];
+  const bareId = node.id.toLowerCase().replace(/^(svc|mod|db|client|worker):/, '');
+  for (const filename of filenames) {
+    const cleanFile = filename.replace(/^\/+/, '').replace(/\\/g, '/').toLowerCase();
+    const matchedByPattern = patterns.some((pattern) => manifestPatternMatchesFile(pattern, filename));
+    const segments = cleanFile.split('/');
+    const matchedById = bareId.length >= 3 && segments.some((seg) => seg === bareId || seg.startsWith(`${bareId}.`));
+    if (matchedByPattern || matchedById) {
+      matched.push(filename);
+    }
+  }
+  return matched;
+}
+
 function buildBlastRadius(ctx: AnalysisContext, findings: Finding[]): BlastRadiusGraph {
   const manifest = ctx.snapshot.serviceGraph;
   const shortSha = ctx.pr.headSha.slice(0, 7) || 'unknown';
   const repoSlug = `${ctx.pr.owner}/${ctx.pr.repo}`;
   if (manifest && Array.isArray(manifest.nodes) && manifest.nodes.length > 0) {
-    const nodes = manifest.nodes.map((node) => ({ ...node }));
-    const edges = (manifest.edges ?? []).map((edge) => ({ ...edge }));
     const graphSource: BlastRadiusGraph['graphSource'] = manifest.autoDiscovered ? 'auto-discovered' : 'repo-manifest';
     const manifestProvenance =
       manifest.provenance ??
       (graphSource === 'repo-manifest'
         ? `Committed .ghostdeploy.json at ${shortSha}`
         : `Auto-synthesized from repository metadata at ${shortSha}`);
+
+    let nodes: BlastNode[];
+    let edges: BlastEdge[];
+
+    if (graphSource === 'auto-discovered') {
+      nodes = manifest.nodes.map((node) => ({ ...node }));
+      edges = (manifest.edges ?? []).map((edge) => ({ ...edge }));
+    } else {
+      // Traverse committed repo-manifest starting ONLY from nodes touched by changed files.
+      const changedFilenames = ctx.rawFiles.map((file) => file.filename);
+      const manifestNodesById = new Map<string, BlastNode>();
+      for (const node of manifest.nodes) manifestNodesById.set(node.id, node);
+
+      const seedMatchedFiles = new Map<string, string[]>();
+      for (const node of manifest.nodes) {
+        const matched = matchManifestNodeFiles(node, changedFilenames);
+        if (matched.length > 0) seedMatchedFiles.set(node.id, matched);
+      }
+
+      if (seedMatchedFiles.size === 0) {
+        const changedNode: BlastNode = {
+          id: 'mod:unmapped-files',
+          label: changedFilenames.length === 1 ? changedFilenames[0] : 'Changed Repository Files',
+          kind: 'changed',
+          owner: ctx.owner,
+          risk: 'low',
+          tier: 0,
+          reason:
+            changedFilenames.length > 0
+              ? `No service in .ghostdeploy.json matched ${changedFilenames.slice(0, 3).join(', ')}`
+              : 'No changed files matched any service in .ghostdeploy.json',
+          affectedFiles: changedFilenames,
+        };
+        const generatedManifestJson =
+          manifest.generatedManifestJson ??
+          buildPortableManifestJson({
+            repo: repoSlug,
+            autoGenerated: false,
+            discoveredFrom: ['.ghostdeploy.json'],
+            nodes: [changedNode],
+            edges: [],
+          });
+        return {
+          nodes: [changedNode],
+          edges: [],
+          graphSource: 'repo-manifest',
+          freshness: `Manifest ${manifest.updatedAt ? `updated ${manifest.updatedAt}` : 'from analysed commit'} (${shortSha})`,
+          impactedServicesCount: 0,
+          impactedTeams: [changedNode.owner],
+          manifestProvenance,
+          generatedManifestJson,
+        };
+      }
+
+      const outgoing = new Map<string, BlastEdge[]>();
+      for (const edge of manifest.edges ?? []) {
+        const bucket = outgoing.get(edge.from) ?? [];
+        bucket.push(edge);
+        outgoing.set(edge.from, bucket);
+      }
+
+      const distance = new Map<string, number>();
+      const queue: string[] = [];
+      for (const seedId of seedMatchedFiles.keys()) {
+        distance.set(seedId, 0);
+        queue.push(seedId);
+      }
+
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        const dist = distance.get(current) ?? 0;
+        for (const edge of outgoing.get(current) ?? []) {
+          if (!manifestNodesById.has(edge.to)) continue;
+          if (!distance.has(edge.to)) {
+            distance.set(edge.to, dist + 1);
+            queue.push(edge.to);
+          }
+        }
+      }
+
+      nodes = [];
+      for (const [nodeId, dist] of distance) {
+        const base = manifestNodesById.get(nodeId)!;
+        const tier: BlastNode['tier'] =
+          dist === 0 ? 0 : dist >= 2 || base.kind === 'client' || base.kind === 'worker' ? 2 : 1;
+        const matchedFiles = seedMatchedFiles.get(nodeId);
+        nodes.push({
+          ...base,
+          tier,
+          ...(matchedFiles ? { affectedFiles: matchedFiles } : {}),
+        });
+      }
+
+      edges = (manifest.edges ?? [])
+        .filter((edge) => distance.has(edge.from) && distance.has(edge.to))
+        .map((edge) => ({ ...edge }));
+
+      // Include manifest.clients depending on any reachable node.
+      for (const client of manifest.clients ?? []) {
+        const reachableDeps = (client.dependsOn ?? []).filter((dep) => distance.has(dep));
+        if (reachableDeps.length === 0) continue;
+        const clientId = manifestNodesById.has(client.id) ? client.id : `client:${client.id}`;
+        if (!nodes.some((n) => n.id === clientId)) {
+          nodes.push({
+            id: clientId,
+            label: client.version ? `${client.label} ${client.version}` : client.label,
+            kind: 'client',
+            owner: client.owner,
+            risk: ctx.breaking ? 'critical' : 'medium',
+            tier: 2,
+            reason: ctx.breaking
+              ? `Consumes the removed field(s) ${ctx.breaking.removedFields.join(', ')}`
+              : 'Downstream consumer declared in .ghostdeploy.json',
+          });
+        }
+        for (const dep of reachableDeps) {
+          if (!edges.some((e) => e.from === dep && e.to === clientId)) {
+            edges.push({
+              from: dep,
+              to: clientId,
+              label: 'used by',
+              confidence: 'confirmed',
+              source: '.ghostdeploy.json',
+            });
+          }
+        }
+      }
+    }
+
     const generatedManifestJson =
       manifest.generatedManifestJson ??
       buildPortableManifestJson({
@@ -1506,15 +1788,28 @@ function buildBlastRadius(ctx: AnalysisContext, findings: Finding[]): BlastRadiu
       for (const dependency of client.dependsOn ?? []) addEdge(dependency, id, 'used by');
     }
   } else if (ctx.breaking) {
-    const targets = [
-      { id: 'client:android-4-2', label: 'Android v4.2', owner: 'mobile-android', risk: 'critical' as const, reason: 'Parses QuoteResponse.price, which the diff removes in favour of finalPrice' },
-      { id: 'client:ios-5-1', label: 'iOS v5.1', owner: 'mobile-ios', risk: 'critical' as const, reason: 'Parses QuoteResponse.price and tax from /quote; both fields are removed' },
-      { id: 'client:partner-api-v2', label: 'Partner Checkout API v2', owner: 'partner-integrations', risk: 'high' as const, reason: 'Integrates against the unversioned /quote payload without a contract test' },
-    ];
-    for (const target of targets) {
-      addNode({ ...target, kind: 'client', tier: 2 });
-      const source = serviceIds.find((id) => id.startsWith('svc:')) ?? 'mod:api';
-      addEdge(source, target.id, 'called by clients');
+    const source = serviceIds.find((id) => id.startsWith('svc:')) ?? 'mod:api';
+    if (ctx.breaking.affectedClients.length > 0) {
+      const targets = [
+        { id: 'client:android-4-2', label: 'Android v4.2', owner: 'mobile-android', risk: 'critical' as const, reason: 'Parses QuoteResponse.price, which the diff removes in favour of finalPrice' },
+        { id: 'client:ios-5-1', label: 'iOS v5.1', owner: 'mobile-ios', risk: 'critical' as const, reason: 'Parses QuoteResponse.price and tax from /quote; both fields are removed' },
+        { id: 'client:partner-api-v2', label: 'Partner Checkout API v2', owner: 'partner-integrations', risk: 'high' as const, reason: 'Integrates against the unversioned /quote payload without a contract test' },
+      ];
+      for (const target of targets) {
+        addNode({ ...target, kind: 'client', tier: 2 });
+        addEdge(source, target.id, 'called by clients');
+      }
+    } else {
+      addNode({
+        id: 'client:api-consumers',
+        label: 'Downstream API Consumers',
+        kind: 'client',
+        owner: 'api-consumers',
+        risk: 'high',
+        tier: 2,
+        reason: `Consumes removed field(s): ${ctx.breaking.removedFields.join(', ')}`,
+      });
+      addEdge(source, 'client:api-consumers', 'called by clients');
     }
   } else if (ctx.pricing.isPricing) {
     addNode({
@@ -2033,6 +2328,34 @@ function emptyGate(stage: GateDecision['stage']): GateDecision {
   return { stage, status: 'ALLOWED', summary: '', blockers: [] };
 }
 
+const NON_MITIGATABLE_FINDING_IDS = new Set([
+  'finding-changes-requested',
+  'finding-flaky-ci',
+]);
+
+function legacyConditionMatchesFinding(condition: ReleaseCondition, finding: Finding): boolean {
+  if (condition.origin === 'manual') return false;
+  if (condition.blocksStage !== finding.blocksStage) return false;
+  const condText = `${condition.title} ${condition.detail}`.toLowerCase();
+  if (
+    finding.category === 'failure-mode' &&
+    /toast|500|stack|dev/.test(condText) &&
+    /toast|500|remote/.test(finding.title.toLowerCase())
+  ) {
+    return true;
+  }
+  if (finding.category === 'schema-migration' && /migration|backfill|dual-write|column/.test(condText)) {
+    return true;
+  }
+  if (finding.category === 'api-contract' && /migrat|client|field|contract|compat/.test(condText)) {
+    return true;
+  }
+  if (finding.category === 'feature-flag' && /flag|default[- ]?off|kill switch|backfill|migrat/.test(condText)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Recomputes merge/deploy/expose gates, risk score/tier and the release checklist
  * from the report's findings, conditions, CI state and linked Jira tasks.
@@ -2043,13 +2366,22 @@ export function recomputeGates(report: AnalysisReport): AnalysisReport {
   const conditions = report.conditions;
   const { pr } = report;
 
-  // A DEPLOY/EXPOSE finding is mitigated once every blocking condition at that stage is satisfied.
-  const stageFullySatisfied = (stage: GateDecision['stage']): boolean => {
-    const stageConditions = conditions.filter((condition) => condition.blocksStage === stage && !condition.postRollout);
-    return stageConditions.length > 0 && stageConditions.every((condition) => condition.satisfied);
+  // A DEPLOY/EXPOSE finding is mitigated ONLY by a confirmed & satisfied condition
+  // explicitly bound to that finding (never critical findings, CHANGES_REQUESTED, or flaky CI).
+  const isMitigated = (finding: Finding): boolean => {
+    if (finding.blocksStage !== 'DEPLOY' && finding.blocksStage !== 'EXPOSE') return false;
+    if (finding.severity === 'critical') return false;
+    if (NON_MITIGATABLE_FINDING_IDS.has(finding.id)) return false;
+    return conditions.some((condition) => {
+      if (condition.postRollout) return false;
+      if (!condition.confirmed || !condition.satisfied) return false;
+      if (condition.blocksStage !== finding.blocksStage) return false;
+      if (Array.isArray(condition.mitigatesFindingIds)) {
+        return condition.mitigatesFindingIds.includes(finding.id);
+      }
+      return legacyConditionMatchesFinding(condition, finding);
+    });
   };
-  const isMitigated = (finding: Finding): boolean =>
-    (finding.blocksStage === 'DEPLOY' || finding.blocksStage === 'EXPOSE') && stageFullySatisfied(finding.blocksStage);
 
   // ----- MERGE -----
   const mergeHard = findings.filter(
@@ -2070,20 +2402,43 @@ export function recomputeGates(report: AnalysisReport): AnalysisReport {
       failedChecks.length > 0 ? `Failing CI checks: ${failedChecks.join(', ')}` : 'Required CI checks are failing'
     );
   }
+  const mergeCoverageOrCiWarnings: string[] = [];
+  if (pr.ciStatus === 'pending') {
+    mergeCoverageOrCiWarnings.push('CI checks are pending — wait for required checks to finish before merging');
+  } else if (pr.ciStatus === 'unknown') {
+    mergeCoverageOrCiWarnings.push('CI status is unknown — verify required checks ran and passed before merging');
+  }
+  if (pr.truncated === true) {
+    mergeCoverageOrCiWarnings.push(
+      'PR analysis coverage is truncated — some files, reviews, or checks were omitted by GitHub pagination limits'
+    );
+  }
+  if ((pr.missingPatchesCount ?? 0) > 0) {
+    mergeCoverageOrCiWarnings.push(
+      `PR analysis coverage is incomplete — ${pr.missingPatchesCount} changed file(s) had no diff patch returned`
+    );
+  }
+
   let mergeStatus: GateStatus;
   let mergeSummary: string;
   if (mergeBlockers.length > 0) {
     mergeStatus = 'BLOCKED';
+    mergeBlockers.push(...mergeCoverageOrCiWarnings);
     mergeSummary = `Merge blocked by ${mergeBlockers.length} required finding(s)/CI failure. Resolve before merging.`;
-  } else if (mergeMedium.length > 0 || mergeConditionsPending.length > 0) {
+  } else if (
+    mergeMedium.length > 0 ||
+    mergeConditionsPending.length > 0 ||
+    mergeCoverageOrCiWarnings.length > 0
+  ) {
     mergeStatus = 'CONDITIONAL';
+    for (const warning of mergeCoverageOrCiWarnings) mergeBlockers.push(warning);
     for (const finding of mergeMedium) mergeBlockers.push(finding.title);
     for (const condition of mergeConditionsPending) {
       mergeBlockers.push(
         `Condition (${condition.confirmed ? 'unsatisfied' : 'unconfirmed'}): ${condition.title}`
       );
     }
-    mergeSummary = `Merge is conditional on ${mergeBlockers.length} medium finding or merge condition(s) being addressed.`;
+    mergeSummary = `Merge is conditional on ${mergeBlockers.length} medium finding, coverage/CI warning, or merge condition(s) being addressed.`;
   } else {
     mergeStatus = 'ALLOWED';
     mergeSummary = `No merge-blocking findings; CI is ${pr.ciStatus} and no merge conditions remain.`;
@@ -2363,7 +2718,14 @@ export function analyzePullRequest(input: AnalyzeInput): AnalysisReport {
   commentsAll.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   // Keep empty-body APPROVED reviews in commentsAll for stale/rubber-stamp detection,
   // but do not surface blank entries in the review excerpt list shown by the UI.
-  const reviewComments = commentsAll.filter((comment) => comment.body.trim().length > 0).slice(0, 12);
+  // Bound stored reviewComments & patch previews to stay well under Forge KVS limits.
+  const reviewComments = commentsAll
+    .filter((comment) => comment.body.trim().length > 0)
+    .slice(0, 25)
+    .map((comment) => ({
+      ...comment,
+      body: comment.body.length > 1200 ? `${comment.body.slice(0, 1199).trimEnd()}…` : comment.body,
+    }));
 
   const rawFiles = snapshot.files.map((file) => ({ ...file }));
   const changedFiles: ChangedFileSummary[] = rawFiles.map((file) => ({
@@ -2372,17 +2734,31 @@ export function analyzePullRequest(input: AnalyzeInput): AnalysisReport {
     additions: file.additions,
     deletions: file.deletions,
     category: classifyFile(file.filename, file.patch),
-    patchPreview: file.patch.slice(0, 1800),
+    patchPreview: file.patch.slice(0, 1500),
   }));
 
   const corpusForOwner = `${pr.title} ${pr.body} ${rawFiles.map((file) => file.filename).join(' ')}`;
   const owner = inferOwner(pr.repo, corpusForOwner);
 
   const manifestClients = snapshot.serviceGraph?.clients ?? [];
+  const demoConsumerHay = [
+    pr.repo,
+    pr.title,
+    pr.body,
+    ...rawFiles.map((file) => `${file.filename} ${file.patch.slice(0, 600)}`),
+    ...commentsAll.map((comment) => comment.body),
+  ]
+    .join(' ')
+    .toLowerCase();
+  const isCheckoutMobileContract =
+    /\b(checkout|quote|quoteresponse|ghostdeploy-demo-shop)\b/.test(demoConsumerHay) &&
+    /\b(android|ios|mobile|quoteresponse|\/quote)\b/.test(demoConsumerHay);
   const inferredClients =
     manifestClients.length > 0
       ? manifestClients.map((client) => `${client.label} ${client.version}`)
-      : ['Android v4.2', 'iOS v5.1', 'Partner Checkout API v2'];
+      : isCheckoutMobileContract
+        ? ['Android v4.2', 'iOS v5.1', 'Partner Checkout API v2']
+        : [];
 
   const pricing = detectPricing(rawFiles);
   const schema = detectSchemaChanges(rawFiles);

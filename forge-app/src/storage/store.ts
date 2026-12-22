@@ -18,6 +18,7 @@ export interface StoredWorkspaceState {
   version: 1;
   contextKey: string;
   prUrl: string;
+  headSha?: string;
   report: AnalysisReport;
   conditionStates: Record<string, StoredConditionState>;
   manualConditions: ReleaseCondition[];
@@ -50,12 +51,89 @@ export async function loadStoredState(storageKey: string): Promise<StoredWorkspa
   }
 }
 
+const MAX_STORED_STATE_BYTES = 200000;
+
+function serializedByteSize(value: unknown): number {
+  const json = JSON.stringify(value);
+  return typeof Buffer !== 'undefined' ? Buffer.byteLength(json, 'utf8') : json.length;
+}
+
+function fitStoredState(state: StoredWorkspaceState): { payload: StoredWorkspaceState; bytes: number } {
+  const initialBytes = serializedByteSize(state);
+  if (initialBytes <= MAX_STORED_STATE_BYTES) {
+    return { payload: state, bytes: initialBytes };
+  }
+
+  const trimmed = JSON.parse(JSON.stringify(state)) as StoredWorkspaceState;
+  const trimSteps: Array<{
+    patchMax: number;
+    commentMax: number;
+    maxComments?: number;
+    maxFiles?: number;
+    prBodyMax?: number;
+    dropGeneratedManifest?: boolean;
+  }> = [
+    { patchMax: 400, commentMax: 400 },
+    { patchMax: 120, commentMax: 200 },
+    { patchMax: 0, commentMax: 160, maxComments: 12, prBodyMax: 1200 },
+    { patchMax: 0, commentMax: 80, maxComments: 6, maxFiles: 60, prBodyMax: 400, dropGeneratedManifest: true },
+    { patchMax: 0, commentMax: 0, maxComments: 0, maxFiles: 30, prBodyMax: 0, dropGeneratedManifest: true },
+  ];
+
+  let bytes = initialBytes;
+  for (const step of trimSteps) {
+    if (Array.isArray(trimmed.report.changedFiles)) {
+      if (typeof step.maxFiles === 'number') {
+        trimmed.report.changedFiles = trimmed.report.changedFiles.slice(0, step.maxFiles);
+      }
+      trimmed.report.changedFiles = trimmed.report.changedFiles.map((file) => ({
+        ...file,
+        patchPreview: step.patchMax > 0 ? (truncateText(file.patchPreview, step.patchMax) ?? '') : '',
+      }));
+    }
+
+    if (Array.isArray(trimmed.report.reviewComments)) {
+      if (typeof step.maxComments === 'number') {
+        trimmed.report.reviewComments = trimmed.report.reviewComments.slice(0, step.maxComments);
+      }
+      trimmed.report.reviewComments = trimmed.report.reviewComments.map((comment) => ({
+        ...comment,
+        body: step.commentMax > 0 ? (truncateText(comment.body, step.commentMax) ?? '') : '',
+      }));
+    }
+
+    if (typeof step.prBodyMax === 'number' && typeof trimmed.report.pr?.body === 'string') {
+      trimmed.report.pr.body =
+        step.prBodyMax > 0 ? (truncateText(trimmed.report.pr.body, step.prBodyMax) ?? '') : '';
+    }
+
+    if (step.dropGeneratedManifest && trimmed.report.blastRadius) {
+      delete trimmed.report.blastRadius.generatedManifestJson;
+    }
+
+    bytes = serializedByteSize(trimmed);
+    if (bytes <= MAX_STORED_STATE_BYTES) {
+      return { payload: trimmed, bytes };
+    }
+  }
+
+  return { payload: trimmed, bytes };
+}
+
 /** Persists state for a context. Storage failures are logged, never fatal to the request. */
 export async function saveStoredState(state: StoredWorkspaceState): Promise<void> {
+  const { payload, bytes } = fitStoredState(state);
+  if (bytes > MAX_STORED_STATE_BYTES) {
+    console.warn(
+      `GhostDeploy: state payload for ${state.contextKey} is ${bytes} bytes after trimming (limit ${MAX_STORED_STATE_BYTES}).`
+    );
+  }
   try {
-    await kvs.set(kvsKey(state.contextKey), state);
+    await kvs.set(kvsKey(state.contextKey), payload);
   } catch (error) {
-    console.warn(`GhostDeploy: failed to persist ${state.contextKey}: ${(error as Error).message}`);
+    console.warn(
+      `GhostDeploy: failed to persist ${state.contextKey} (${bytes} bytes): ${(error as Error).message}`
+    );
   }
 }
 
@@ -66,7 +144,9 @@ export async function saveStoredState(state: StoredWorkspaceState): Promise<void
 const MAX_MANIFEST_CACHE_BYTES = 32000;
 
 function manifestCacheKey(owner: string, repo: string): string {
-  return `manifest:${owner.toLowerCase()}/${repo.toLowerCase()}`;
+  const safeOwner = owner.toLowerCase().replace(/[^A-Za-z0-9._-]/g, '_');
+  const safeRepo = repo.toLowerCase().replace(/[^A-Za-z0-9._-]/g, '_');
+  return `manifest_${safeOwner}__${safeRepo}`.slice(0, 100);
 }
 
 function truncateText(value: string | undefined, max: number): string | undefined {
@@ -203,6 +283,7 @@ export function buildStoredState(
     version: 1,
     contextKey,
     prUrl: report.pr.url,
+    headSha: report.pr.headSha,
     report,
     conditionStates,
     manualConditions,
@@ -215,14 +296,18 @@ export function buildStoredState(
 
 /**
  * Re-applies persisted user decisions onto a freshly analysed report for the same
- * PR: toggled `confirmed`/`satisfied` flags, manual conditions, created Jira tasks
- * and the selected rollout plan. Findings and diff-derived items stay fresh.
+ * PR: toggled `confirmed`/`satisfied` flags (only when the PR headSha is unchanged
+ * so stale sign-offs never survive new commits), manual conditions, created Jira
+ * tasks and the selected rollout plan. Findings and diff-derived items stay fresh.
  */
 export function applyStoredUserState(report: AnalysisReport, stored: StoredWorkspaceState | null): AnalysisReport {
   if (!stored || stored.prUrl !== report.pr.url) return report;
 
+  const storedHeadSha = stored.headSha ?? stored.report?.pr?.headSha;
+  const sameHeadSha = Boolean(storedHeadSha && report.pr.headSha && storedHeadSha === report.pr.headSha);
+
   const conditions: ReleaseCondition[] = report.conditions.map((condition) => {
-    if (condition.origin === 'manual') return condition;
+    if (condition.origin === 'manual' || !sameHeadSha) return condition;
     const saved = stored.conditionStates[condition.id];
     return saved ? { ...condition, confirmed: saved.confirmed, satisfied: saved.satisfied } : condition;
   });
