@@ -1,6 +1,7 @@
 import type {
   BlastEdge,
   BlastNode,
+  CallerEvidence,
   DemoPreset,
   PullRequestSummary,
   ReviewCommentExcerpt,
@@ -44,6 +45,7 @@ export interface PrSnapshot {
   files: RawPullRequestFile[];
   reviews: ReviewCommentExcerpt[];
   comments: ReviewCommentExcerpt[];
+  callers?: CallerEvidence;
   serviceGraph?: ServiceGraphManifest;
 }
 

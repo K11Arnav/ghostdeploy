@@ -86,6 +86,8 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUM: ${{ github.event.pull_request.number }}
         run: |
+          # JavaScript template literals must reach Node unchanged.
+          # shellcheck disable=SC2016
           node -e '
             import("node:child_process").then(async ({ execSync }) => {
               const fs = await import("node:fs");
@@ -139,3 +141,25 @@ jobs:
               console.log(lines.join("\n"));
             });
           '
+
+  typescript-callers:
+    name: GhostDeploy TypeScript callers
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: forge-app/package-lock.json
+      - run: npm ci --prefix forge-app --ignore-scripts
+      - run: node forge-app/scripts/callers.mjs
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}

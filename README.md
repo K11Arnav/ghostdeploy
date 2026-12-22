@@ -33,6 +33,16 @@ The 7 developer pain points GhostDeploy solves (from the pain-points research):
 6. **Flaky CI / retry loops hiding real regressions** ([devops.com](https://devops.com/your-ci-retries-are-hiding-real-bugs)).
 7. **Destructive DB migrations breaking rolling deploys** ([Batunet](https://batunet.com/en/knowledge/databases/zero-downtime-database-migrations)).
 
+## TypeScript caller paths
+
+Open **Blast Radius → TypeScript caller paths** to see which functions call code in a changed service file. For example, both `quoteOrder` and `runMonthlyRenewals` call `calculatePrice`. The file and line identify the function declaration at the pull request head. A path describes possible impact. It does not establish that a particular function changed or ran.
+
+The [CI job](.github/workflows/ci.yml) checks out the PR head and runs the [TypeScript compiler analysis](forge-app/scripts/callers.mjs) over production TypeScript files in `services/`. It follows incoming calls for up to three hops and publishes up to 24 paths in a GitHub Actions notice. The job uses read-only permissions. No graph database or additional service is required.
+
+Forge reads the annotation for the matching commit, checks its paths against the changed files, and includes the evidence in Jira and Rovo. Ask the Release Reviewer “Which functions could be affected by this pricing change? Include files and lines.” The evidence is advisory and cannot change release gates. Repositories without the workflow keep their existing analysis. Missing evidence can also mean the job is pending, the source was deleted, or a call could not be resolved statically.
+
+Run `npm test --prefix forge-app` to check compiler resolution and the GitHub integration locally.
+
 ## System Architecture
 
 ```mermaid

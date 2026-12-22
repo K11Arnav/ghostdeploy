@@ -71,7 +71,19 @@ export interface BlastEdge {
   source: string;
 }
 
+export interface FunctionLocation {
+  file: string;
+  name: string;
+  line: number;
+}
+
+export interface CallerEvidence {
+  paths: FunctionLocation[][];
+  truncated: boolean;
+}
+
 export interface BlastRadiusGraph {
+  callers?: CallerEvidence;
   nodes: BlastNode[];
   edges: BlastEdge[];
   graphSource: 'repo-manifest' | 'auto-discovered' | 'static-inference';
