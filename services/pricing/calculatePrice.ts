@@ -1,9 +1,12 @@
 /**
  * pricing-engine service.
  *
- * All monetary values are integer minor units (for example 1999 is $19.99).
- * The clean order is: subtotal -> tax -> coupon discount -> total.
+ * Clean order: subtotal -> tax -> coupon discount -> total.
+ * Regression (INC-291): tax must be computed on the pre-discount
+ * subtotal, and the coupon discount must be rounded after the tax.
  */
+
+import { featureFlags } from "../../config/featureFlags.ts";
 
 export interface PricingInput {
   /** Subtotal in integer minor units. */
@@ -23,9 +26,7 @@ export interface PriceBreakdown {
   appliedCoupon: string | null;
   discountAmount: number;
   taxAmount: number;
-  /** Subtotal minus the coupon discount, plus tax. */
   total: number;
-  /** Alias of total, kept for downstream consumers. */
   finalPrice: number;
 }
 
@@ -69,6 +70,10 @@ function resolveCoupon(input: PricingInput, subtotal: number): { appliedCoupon: 
   }
   const coupon = findCoupon(input.coupon);
   if (!coupon || !isCouponActive(coupon)) {
+    return { appliedCoupon: null, discountAmount: 0 };
+  }
+  if (coupon.dynamic && !featureFlags.enableDynamicCoupons) {
+    // Dynamic coupons are gated behind the enableDynamicCoupons flag.
     return { appliedCoupon: null, discountAmount: 0 };
   }
   return {

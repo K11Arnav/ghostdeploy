@@ -1,7 +1,9 @@
 import { calculatePrice } from "../pricing/calculatePrice.ts";
 
 export interface Quote {
+  /** @deprecated Use finalPrice. Kept so Android v4.2 and iOS v5.1 stay compatible. */
   price: number;
+  finalPrice: number;
   currency: string;
   appliedCoupon: string | null;
   taxAmount: number;
@@ -24,7 +26,9 @@ export function quoteOrder(input: QuoteInput): Quote {
   });
 
   return {
+    // price is a deprecated alias of finalPrice for older mobile clients.
     price: breakdown.total,
+    finalPrice: breakdown.total,
     currency: breakdown.currency,
     appliedCoupon: breakdown.appliedCoupon,
     taxAmount: breakdown.taxAmount
