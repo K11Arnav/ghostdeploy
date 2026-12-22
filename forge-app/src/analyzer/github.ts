@@ -1,3 +1,4 @@
+import { readCallers } from './callers';
 import type { BlastEdge, BlastNode, PullRequestSummary, ReviewCommentExcerpt } from '../shared/types';
 import { getFallbackPrSnapshot, type PrSnapshot, type RawPullRequestFile, type ServiceGraphManifest } from './presets';
 
@@ -166,6 +167,9 @@ interface GhIssueComment {
 }
 
 interface GhCheckRun {
+  head_sha?: string;
+  app?: { slug?: string };
+  output?: { annotations_count?: number };
   id?: number;
   name?: string;
   status?: string;
@@ -1542,6 +1546,25 @@ export async function fetchServiceGraphManifest(
   return synthesizeRepoManifest({ owner, repo, headSha, files, rawMetadata }) ?? undefined;
 }
 
+async function fetchCallers(owner: string, repo: string, sha: string, runs: GhCheckRun[], files: RawPullRequestFile[]) {
+  const job = runs.filter(run => run.name === 'GhostDeploy TypeScript callers' &&
+    run.head_sha === sha && run.app?.slug === 'github-actions')
+    .sort((a, b) => (b.id ?? 0) - (a.id ?? 0))[0];
+  if (!job?.id || job.conclusion !== 'success' || !job.output?.annotations_count) return;
+  try {
+    const notes = await githubGetJson<Array<{message: string}>>(
+      `/repos/${owner}/${repo}/check-runs/${job.id}/annotations?per_page=50`
+    );
+    const changed = new Set(files.map(file => file.filename));
+    for (const note of notes ?? []) {
+      const callers = readCallers(note.message, sha, changed);
+      if (callers) return callers;
+    }
+  } catch {
+    // Optional CI evidence must never turn a live report into a demo snapshot.
+  }
+}
+
 function buildLiveUrl(owner: string, repo: string, number: number): string {
   return `https://github.com/${owner}/${repo}/pull/${number}`;
 }
@@ -1650,6 +1673,7 @@ export async function fetchPrSnapshot(
 
     return {
       pr: summary,
+      callers: await fetchCallers(owner, repo, headSha, checkRunList, normalizedFiles),
       files: normalizedFiles,
       reviews: reviewList
         .map(toReviewExcerpt)

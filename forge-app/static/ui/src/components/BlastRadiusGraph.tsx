@@ -197,6 +197,21 @@ export function BlastRadiusGraph({ graph }: { graph: BlastRadiusGraph }) {
         </div>
       </div>
 
+      {graph.callers && (
+        <details className="caller-paths">
+          <summary>TypeScript caller paths · {graph.callers.paths.length}{graph.callers.truncated ? '+' : ''}</summary>
+          <p>Functions in changed service files and their possible callers, up to three hops. Static analysis from PR CI.</p>
+          <ol>
+            {graph.callers.paths.map((path, i) => (
+              <li key={i}>
+                {path.map(({ name, file, line }, j) => (
+                  <span key={j}>{j > 0 && ' ← '}<strong>{name}</strong> <code>{file}:{line}</code></span>
+                ))}
+              </li>
+            ))}
+          </ol>
+        </details>
+      )}
       {showManifest && manifestJson ? (
         <div className="manifest-drawer" role="region" aria-label="Generated .ghostdeploy.json manifest">
           <div className="manifest-drawer-head">

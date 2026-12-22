@@ -1117,3 +1117,51 @@ test('P1 regression: camelCase object-property feature flags in config/featureFl
     'expected default-on finding when enableDynamicCoupons defaults to true'
   );
 });
+
+test('CI caller annotations are bound to the PR head and changed files and never change verdicts', async (t) => {
+  const { fetchPrSnapshot } = await import('../github');
+  const ref = parsePullRequestInput('demo/shop#12')!;
+  const headSha = 'a'.repeat(40);
+  const file = 'services/pricing/calculatePrice.ts';
+  const path = [
+    { file, name: 'calculatePrice', line: 81 },
+    { file: 'services/checkout/quoteController.ts', name: 'quoteOrder', line: 18 },
+  ];
+  const notice = (paths: unknown[], sha = headSha) =>
+    'ghostdeploy-callers-v1:' + JSON.stringify({ headSha: sha, paths });
+  let message = notice([path]);
+  let calls = 0;
+  let checkSha = headSha;
+  t.mock.method(globalThis, 'fetch', async (input: string) => {
+    const url = new URL(input);
+    if (url.hostname === 'raw.githubusercontent.com') return new Response('', { status: 404 });
+    if (url.pathname.endsWith('/pulls/12')) return Response.json({ head: { sha: headSha } });
+    if (url.pathname.endsWith('/files')) return Response.json([{ filename: file }]);
+    if (url.pathname.endsWith('/check-runs')) return Response.json({ check_runs: [{
+      id: 42, head_sha: checkSha, name: 'GhostDeploy TypeScript callers',
+      app: { slug: 'github-actions' }, output: { annotations_count: 1 },
+      status: 'completed', conclusion: 'success',
+    }] });
+    if (url.pathname.endsWith('/check-runs/42/annotations')) {
+      calls++;
+      if (!message) return new Response('', { status: 403 });
+      return Response.json([{ message }]);
+    }
+    return Response.json([]);
+  });
+  const live = await fetchPrSnapshot(ref);
+  const report = analyzePullRequest({ snapshot: live, now: NOW });
+  assert.deepEqual(report.blastRadius.callers?.paths, [path]);
+  for (message of ['', 'ghostdeploy-callers-v1:{', notice([path], 'b'.repeat(40)),
+    notice([[path[1], path[0]]]), notice([[path[0], { ...path[1], file: 'services/../secret.ts' }]]),
+    notice(Array(25).fill(path))]) {
+    const snapshot = await fetchPrSnapshot(ref);
+    assert.equal(snapshot.pr.dataSource, 'live-github');
+    assert.equal(snapshot.callers, undefined);
+    assert.deepEqual(analyzePullRequest({ snapshot, now: NOW }).gates, report.gates);
+  }
+  checkSha = 'b'.repeat(40);
+  const count = calls;
+  await fetchPrSnapshot(ref);
+  assert.equal(calls, count);
+});

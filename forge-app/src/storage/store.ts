@@ -109,6 +109,7 @@ function fitStoredState(state: StoredWorkspaceState): { payload: StoredWorkspace
 
     if (step.dropGeneratedManifest && trimmed.report.blastRadius) {
       delete trimmed.report.blastRadius.generatedManifestJson;
+      delete trimmed.report.blastRadius.callers;
     }
 
     bytes = serializedByteSize(trimmed);

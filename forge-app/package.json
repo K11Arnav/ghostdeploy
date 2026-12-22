@@ -6,7 +6,7 @@
   "scripts": {
     "build:ui": "cd static/ui && npm run build",
     "typecheck": "tsc --noEmit",
-    "test": "npx tsx --test src/analyzer/__tests__/engine.test.ts"
+    "test": "npx tsx --test src/analyzer/__tests__/engine.test.ts scripts/callers.test.mjs"
   },
   "dependencies": {
     "@forge/api": "^6.1.1",

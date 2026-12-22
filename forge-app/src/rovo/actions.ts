@@ -220,6 +220,9 @@ export async function rovoAnalyzePr(payload: unknown, context?: unknown) {
     reversibility: report.reversibility,
     blastRadius: {
       graphSource: report.blastRadius.graphSource,
+      edges: report.blastRadius.edges.slice(0, 24),
+      edgesTruncated: report.blastRadius.edges.length > 24,
+      callers: report.blastRadius.callers ?? null,
       manifestProvenance: report.blastRadius.manifestProvenance ?? null,
       impactedServicesCount: report.blastRadius.impactedServicesCount,
       impactedTeams: report.blastRadius.impactedTeams,
@@ -322,6 +325,7 @@ export async function rovoGetGates(payload: unknown, context?: unknown) {
     projectKey: projectKey ?? null,
     analyzedAt: report.analyzedAt,
     pr: compactPr(report.pr),
+    callerEvidence: report.blastRadius.callers ?? null,
     gates: {
       merge: report.gates.merge,
       deploy: report.gates.deploy,

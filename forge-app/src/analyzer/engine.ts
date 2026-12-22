@@ -2824,6 +2824,7 @@ export function analyzePullRequest(input: AnalyzeInput): AnalysisReport {
 
   const conditions = buildConditions(ctx, findings, incidents);
   const blastRadius = buildBlastRadius(ctx, findings);
+  if (input.snapshot.callers) blastRadius.callers = input.snapshot.callers;
   const { plans, combined, recommendedId } = buildRolloutPlans(ctx, findings, conditions);
 
   const selectedPlanId = plans.some((plan) => plan.id === input.selectedRolloutPlanId)
